@@ -3,7 +3,10 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Activity, Choice, HiddenEntry, Queue, QueueItem, ReviewStatus } from '../types'
 
-const POLL_MS = 5 * 60 * 1000
+/** How often a new result is fetched when the refreshMinutes option is unset, and its bounds. */
+const DEFAULT_REFRESH_MINUTES = 2
+const MIN_REFRESH_MINUTES = 1
+const MAX_REFRESH_MINUTES = 60
 /** How often a session looks at the shared file for a newer result. */
 const TICK_MS = 30 * 1000
 /** How long a claim to fetch holds, longer than the 120 s AID.review-queue timeout. */
@@ -208,7 +211,19 @@ function markerColor(state: ReviewStatus | undefined, doing: Activity | undefine
   }
 }
 
-type Config = { aidPath: string; owner: string; workspace: string; reviewCommand: string }
+type Config = { aidPath: string; owner: string; workspace: string; reviewCommand: string; refreshMinutes: number }
+
+/** The refresh interval in minutes, held between the bounds; the default when unset or not a number. */
+function minutesOf(value: unknown): number {
+  const minutes = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
+  if (typeof minutes !== 'number' || !Number.isFinite(minutes)) return DEFAULT_REFRESH_MINUTES
+  return Math.min(MAX_REFRESH_MINUTES, Math.max(MIN_REFRESH_MINUTES, minutes))
+}
+
+/** How long a fetched result stays fresh, from the refreshMinutes option. */
+function pollMs(): number {
+  return config.refreshMinutes * 60 * 1000
+}
 
 function configOf(options: Record<string, unknown> | undefined): Config {
   const text = (key: string, fallback: string) => {
@@ -220,6 +235,7 @@ function configOf(options: Record<string, unknown> | undefined): Config {
     owner: text('owner', ''),
     workspace: text('workspace', ''),
     reviewCommand: text('reviewCommand', 'pr-review-queue:review').replace(/^\//, ''),
+    refreshMinutes: minutesOf(options?.refreshMinutes),
   }
 }
 
@@ -290,7 +306,7 @@ async function readShared($: EngineInterface, path: string): Promise<Shared | un
 
 /**
  * One check of the shared queue. A session uses a result younger than
- * POLL_MS that any session fetched. When the result is older, one session
+ * the refresh interval that any session fetched. When the result is older, one session
  * claims the fetch and the rest keep showing the old result until the new
  * one lands. The claim is a write followed by a read-back, so two sessions
  * that claim at the same moment can both fetch once, which costs one extra
@@ -373,7 +389,7 @@ async function check($: EngineInterface): Promise<void> {
     shared = {}
   }
   unreadableSince = undefined
-  if (shared.result && now - (shared.fetchedAt ?? 0) < POLL_MS) {
+  if (shared.result && now - (shared.fetchedAt ?? 0) < pollMs()) {
     if (shared.fetchedAt !== lastSeen) {
       lastSeen = shared.fetchedAt ?? 0
       await apply($, shared.result)
@@ -393,12 +409,12 @@ async function check($: EngineInterface): Promise<void> {
 
 /**
  * A check with no shared file, used when neither XDG_CACHE_HOME nor HOME is
- * set or the cache cannot be written. It runs at most once per POLL_MS,
+ * set or the cache cannot be written. It runs at most once per refresh interval,
  * though the timer fires every TICK_MS.
  */
 async function poll($: EngineInterface): Promise<void> {
   const now = await $.clock.now()
-  if (lastSeen !== 0 && now - lastSeen < POLL_MS) return
+  if (lastSeen !== 0 && now - lastSeen < pollMs()) return
   lastSeen = now
   await apply($, await fetchQueue($))
 }
@@ -621,7 +637,8 @@ export const register: Register = (on, options) => {
     await update($, isEnabled, () => wanted)
     if (wanted) {
       startPolling($)
-      return { text: 'The PR review queue is on. It checks your review queue every 5 minutes.' }
+      const every = config.refreshMinutes === 1 ? 'minute' : `${config.refreshMinutes} minutes`
+      return { text: `The PR review queue is on. It checks your review queue every ${every}.` }
     }
     await stopPolling($)
     return { text: 'The PR review queue is off.' }
