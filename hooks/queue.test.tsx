@@ -297,7 +297,7 @@ test('a session shows a fresh result another session fetched, without running AI
   expect(shared.result.total).toBe(2)
   expect(shared.claimedBy).toBeUndefined()
 
-  // Turning the queue off and on again within 5 minutes reuses that file.
+  // Turning the queue off and on again within the refresh interval reuses that file.
   await queueSwitch($, 'off')
   await queueSwitch($, 'on')
   await settle()
@@ -743,4 +743,44 @@ test('offering buttons opens a collapsed list, and a pull request the list does 
   await settle()
   expect((await linesOf(ui))[1]).toMatch(/^○ acme\/app#2 \[✓\]/)
   await ui.unmount()
+})
+
+/** A session whose queue fetches are counted, with a clock the test moves. */
+async function refreshSession($: Parameters<Body>[0], on: On) {
+  const ran: string[][] = []
+  const clock = { now: 1_000_000 }
+  on('command.register', () => ({ value: { command: 'pr-queue' } }))
+  on('clock.every', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  sharedCache(on, new Map(), clock)
+  on('process.run', (_, e) => (ran.push([...e.argv]), { value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const answer = (await queueSwitch($, 'on')) as { text: string }
+  await settle()
+  /** Moves the clock, then turns the queue off and on, which checks the shared result at once. */
+  const after = async (ms: number) => {
+    clock.now += ms
+    await queueSwitch($, 'off')
+    await queueSwitch($, 'on')
+    await settle()
+    return ran.length
+  }
+  return { answer: answer.text, fetches: () => ran.length, after }
+}
+
+test('the queue fetches a new result every 2 minutes by default', async ($, on) => {
+  const { answer, fetches, after } = await refreshSession($, on)
+  expect(answer).toBe('The PR review queue is on. It checks your review queue every 2 minutes.')
+  expect(fetches()).toBe(1)
+  expect(await after(90_000)).toBe(1)
+  expect(await after(60_000)).toBe(2)
+})
+
+test('the refreshMinutes option sets how often the queue fetches', { options: { refreshMinutes: 10 } }, async ($, on) => {
+  const { answer, fetches, after } = await refreshSession($, on)
+  expect(answer).toBe('The PR review queue is on. It checks your review queue every 10 minutes.')
+  expect(fetches()).toBe(1)
+  expect(await after(6 * 60_000)).toBe(1)
+  expect(await after(5 * 60_000)).toBe(2)
 })

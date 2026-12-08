@@ -24,6 +24,14 @@
       "description": "An absolute directory AID.review-queue reads git remotes from to infer the owner. Empty uses the session's working directory.",
       "default": ""
     },
+    "refreshMinutes": {
+      "type": "number",
+      "title": "Refresh interval (minutes)",
+      "description": "How often the queue runs AID.review-queue for a new result, from 1 to 60 minutes. Sessions sharing a result fetch at most this often.",
+      "default": 2,
+      "min": 1,
+      "max": 60
+    },
     "reviewCommand": {
       "type": "string",
       "title": "Review command",
