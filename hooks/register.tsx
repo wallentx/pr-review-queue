@@ -257,10 +257,12 @@ function configOf(options: Record<string, unknown> | undefined): Config {
 /**
  * The AID.review-queue command line for the configured owner and workspace. The
  * all scope names no owner and a workspace with no git remote, so AID searches
- * every repository.
+ * every repository. The repo scope names the owner of the workspace's repository.
  */
-function queueArgv(config: Config, scope: Scope = 'org'): string[] {
+function queueArgv(config: Config, scope: Scope = 'org', repo?: string): string[] {
   if (scope === 'all') return [config.aidPath, '--json', '--workspace', '/']
+  // The configured owner can differ from the workspace repository's, as in a fork.
+  if (scope === 'repo' && repo) return [config.aidPath, '--json', '--owner', repo.split('/')[0]!]
   const argv = [config.aidPath, '--json']
   if (config.owner) argv.push('--owner', config.owner)
   if (config.workspace) argv.push('--workspace', config.workspace)
@@ -429,6 +431,7 @@ async function tick($: EngineInterface): Promise<void> {
 async function check($: EngineInterface): Promise<void> {
   if (!(await read($, isEnabled))) return
   const gen = scopeGen
+  const sc = scopes
   const path = cachePath
   if (path === undefined) return poll($)
   const now = await $.clock.now()
@@ -453,7 +456,8 @@ async function check($: EngineInterface): Promise<void> {
   await $.fs.write(path, JSON.stringify({ ...shared, claimedBy: holder, claimedAt: now }))
   await $.clock.sleep(CLAIM_SETTLE_MS)
   if ((await readShared($, path))?.claimedBy !== holder) return
-  const { result, mine } = await fetchAll($, () => renewClaim($, path))
+  // The path names this check's scopes, so the fetch uses them even if the scopes change meanwhile.
+  const { result, mine } = await fetchAll($, sc, () => renewClaim($, path))
   const fetchedAt = await $.clock.now()
   // A session that took the claim over owns the next write, so this result is only shown here.
   if ((await readShared($, path))?.claimedBy === holder) {
@@ -475,7 +479,7 @@ async function poll($: EngineInterface): Promise<void> {
   if (lastSeen !== 0 && now - lastSeen < pollMs()) return
   lastSeen = now
   const gen = scopeGen
-  const { result, mine } = await fetchAll($)
+  const { result, mine } = await fetchAll($, scopes)
   if (gen === scopeGen) await apply($, result, mine)
 }
 
@@ -483,19 +487,19 @@ async function poll($: EngineInterface): Promise<void> {
 type Renew = () => Promise<void>
 
 /** Both lists: the review queue first, since its scope names the owners My PRs searches. */
-async function fetchAll($: EngineInterface, renew: Renew = async () => {}): Promise<{ result: Queue; mine: Mine }> {
-  const { result, owners } = await fetchQueue($, scopes.reviews)
+async function fetchAll($: EngineInterface, sc: Scopes, renew: Renew = async () => {}): Promise<{ result: Queue; mine: Mine }> {
+  const { result, owners } = await fetchQueue($, sc.reviews)
   await renew()
   let filters: string[]
-  if (scopes.mine === 'all') {
+  if (sc.mine === 'all') {
     filters = []
-  } else if (scopes.mine === 'repo') {
+  } else if (sc.mine === 'repo') {
     const repo = await workspaceRepoOf($)
     if (!repo) return { result, mine: { kind: 'error', reason: NO_REPO } }
     filters = [`repo:${repo}`]
   } else {
-    // The review list's all scope searched no owners, so the org scope asks AID for them.
-    const org = scopes.reviews === 'all' ? await orgOwners($) : owners
+    // Only the review list's org scope reports the org owners, so any other scope asks AID for them.
+    const org = sc.reviews === 'org' ? owners : await orgOwners($)
     if (org === undefined) {
       return { result, mine: { kind: 'error', reason: 'the review queue check did not report its owners' } }
     }
@@ -559,7 +563,7 @@ async function fetchQueue($: EngineInterface, listScope: Scope): Promise<{ resul
   if (repo === null) return { result: { kind: 'error', reason: NO_REPO } }
   try {
     // Exit 3 still prints valid JSON, so the exit code is not checked here.
-    const { stdout } = await $.process.run(queueArgv(config, listScope), { timeoutMs: 120_000 })
+    const { stdout } = await $.process.run(queueArgv(config, listScope, repo), { timeoutMs: 120_000 })
     const data = JSON.parse(stdout)
     // My PRs searches the same owners. An empty list means AID searched every repository.
     const scope = data?.scope?.owners

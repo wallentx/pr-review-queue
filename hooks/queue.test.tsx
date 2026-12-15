@@ -1109,7 +1109,12 @@ test('My PRs draws every row, so the band scrolls instead of cutting the list', 
 })
 
 /** A session whose workspace is example/infra_config, recording each AID run and My PRs search. */
-async function scopeSession($: Parameters<Body>[0], on: On, store = new Map<string, unknown>()) {
+async function scopeSession(
+  $: Parameters<Body>[0],
+  on: On,
+  store = new Map<string, unknown>(),
+  { hasOrigin = true }: { hasOrigin?: boolean } = {},
+) {
   const aid: string[][] = []
   const searches: string[] = []
   const queue = JSON.stringify({ ...JSON.parse(QUEUE), scope: { owners: ['example'] } })
@@ -1118,7 +1123,10 @@ async function scopeSession($: Parameters<Body>[0], on: On, store = new Map<stri
   on('ui.toast', () => ({ value: undefined }))
   sharedCache(on, new Map(), { now: 1_000_000 }, true, {}, store)
   on('process.run', (_, e) => {
-    if (e.argv[0] === 'git') return outputFor(e.argv, 'git@github.com:example/infra_config.git\n')
+    if (e.argv[0] === 'git') {
+      if (!hasOrigin) return { value: { exitCode: 2, stdout: '', stderr: 'no such remote', isStdoutTruncated: false, isStderrTruncated: false } }
+      return outputFor(e.argv, 'git@github.com:example/infra_config.git\n')
+    }
     if (e.argv[0] === 'gh') searches.push(e.argv.find(arg => arg.startsWith('q='))!)
     else aid.push([...e.argv])
     return outputFor(e.argv, queue)
@@ -1143,9 +1151,11 @@ test('the scope buttons show beside each list while the eyes do, and a picked sc
   expect((await ui.find({ type: 'Text', text: '[Org]' }))?.props).toMatchObject({ color: 'suggestion', bold: true })
   expect((await ui.find({ type: 'Text', text: '[Repo]' }))?.props?.color).toBe('inactive')
 
-  // The repo scope keeps only the workspace's repository.
+  // The repo scope asks for the repository's owner and keeps only that repository.
   await ui.press({ key: 'scope-repo' })
   await settle()
+  expect(aid.filter(argv => !argv.includes('--dry-run')).at(-1)).toEqual(['AID.review-queue', '--json', '--owner', 'example'])
+  expect(searches.at(-1)).toBe('q=is:pr is:open draft:false archived:false author:@me user:example sort:updated-desc')
   expect(store.get('scopes')).toEqual({ reviews: 'repo', mine: 'org' })
   lines = await linesOf(ui)
   expect(lines[0]).toContain('Reviews waiting: 1')
@@ -1160,7 +1170,7 @@ test('the scope buttons show beside each list while the eyes do, and a picked sc
   await ui.press({ key: 'scope-all' })
   await ui.press({ key: 'mine-scope-all' })
   await settle()
-  expect(aid.at(-1)).toEqual(['AID.review-queue', '--json', '--workspace', '/'])
+  expect(aid.filter(argv => !argv.includes('--dry-run')).at(-1)).toEqual(['AID.review-queue', '--json', '--workspace', '/'])
   expect(searches.at(-1)).toBe('q=is:pr is:open draft:false archived:false author:@me sort:updated-desc')
   expect(store.get('scopes')).toEqual({ reviews: 'all', mine: 'all' })
   await ui.unmount()
@@ -1173,3 +1183,12 @@ test('a new session uses the scopes an earlier one kept', async ($, on) => {
   expect(searches[0]).toBe('q=is:pr is:open draft:false archived:false author:@me repo:example/infra_config sort:updated-desc')
   await ui.unmount()
 })
+
+test('a Repo review scope with no GitHub remote leaves the Org My PRs search working', async ($, on) => {
+  const { ui, searches } = await scopeSession($, on, new Map<string, unknown>([['scopes', { reviews: 'repo', mine: 'org' }]]), { hasOrigin: false })
+  const lines = await linesOf(ui)
+  expect(lines[0]).toEndWith('The PR review check failed: the workspace has no GitHub repository')
+  expect(searches[0]).toBe('q=is:pr is:open draft:false archived:false author:@me user:example sort:updated-desc')
+  await ui.unmount()
+})
+
