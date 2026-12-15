@@ -50,6 +50,12 @@ export type Mine =
   | { kind: 'ok'; total: number; isComplete: boolean; items: MineItem[] }
   | { kind: 'error'; reason: string }
 
+/** Which repositories a list searches: the workspace's repository, its owners, or every repository. */
+export type Scope = 'repo' | 'org' | 'all'
+
+/** Each list's scope. */
+export type Scopes = { reviews: Scope; mine: Scope }
+
 /** A hidden pull request, and the query of the session that hid it (the hash its cache file is named with). */
 export type HiddenEntry = { ref: string; query: string }
 
@@ -63,6 +69,8 @@ declare module 'claude-code' {
       mine: Shaped<Mine | null>
       /** Whether the My PRs list is shown. */
       isMineExpanded: boolean
+      /** Each list's scope, also kept in the store across sessions. */
+      scopes: Shaped<Scopes>
       statuses: Shaped<Record<string, ReviewStatus>>
       agents: Shaped<Record<string, string>>
       /** What each running review's subagent is doing, by PR. */
