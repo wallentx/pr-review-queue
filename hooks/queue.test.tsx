@@ -493,7 +493,7 @@ test('the sidebar eyes toggle visibility in place and hidden rows disappear when
   // A hidden row stays in its original position and its eye remains clickable.
   await ui.press({ key: eyeA })
   let lines = await linesOf(ui)
-  expect(lines[0]).toStartWith(' Reviews waiting: 1')
+  expect(lines[0]).toStartWith(' [Repo] [Org] [All] Reviews waiting: 1')
   expect(lines[1]).toStartWith(' ○ example/infra_config#207 ')
   expect(lines[2]).toStartWith(' ○ example/storefront-api#31 ')
   const eyes = await ui.findAll({ type: 'Text', text: /^[]$/ })
@@ -517,7 +517,7 @@ test('the sidebar eyes toggle visibility in place and hidden rows disappear when
   expect(lines[0]).toStartWith(' Reviews waiting: 1')
   expect(lines).toHaveLength(3)
   expect(lines[1]).toStartWith('○ example/storefront-api#31 ')
-  expect(lines[2]).toBe('My PRs: 0')
+  expect(lines[2]).toBe(' My PRs: 0')
   expect(await ui.find({ type: 'Button', key: eyeB })).toBeFalsy()
 
   await ui.press({ key: 'edit' })
@@ -618,7 +618,8 @@ test('each clickable control has its own brightness pulse before any review star
   const tree = (await ui.drawn()) as any
   const buttons = tree.children.flatMap((row: any) => row.children.filter((node: any) => node.type === 'Button'))
   const scopes = buttons.map((button: any) => button.hover.scope)
-  expect(buttons).toHaveLength(8) // Two header controls, two eyes, two PRs, two review actions.
+  // Two header controls and three scopes, two eyes, two PRs, two review actions, and the empty My PRs row's eye and three scopes.
+  expect(buttons).toHaveLength(15)
   expect(new Set(scopes).size).toBe(buttons.length)
   for (const button of buttons) {
     expect(button.hover.inverse).toBe(false)
@@ -733,7 +734,7 @@ test('the list stays drawn after every listed pull request was posted', async ($
   const lines = await linesOf(ui)
   expect(lines[0]).toContain('Reviews waiting: 0')
   expect(lines.slice(1, -1).map(line => line.slice(0, 2))).toEqual(['✓ ', '✓ '])
-  expect(lines.at(-1)).toBe('My PRs: 0')
+  expect(lines.at(-1)).toBe(' My PRs: 0')
   await ui.unmount()
 })
 
@@ -919,7 +920,7 @@ test('My PRs searches my open pull requests that are not drafts, in the owners t
   const { ui, ghCalls } = await mineSession($, on, [minePr(1)])
   expect(ghCalls[0]).toContain('q=is:pr is:open draft:false archived:false author:@me user:acme sort:updated-desc')
   const lines = await linesOf(ui)
-  expect(lines[0]).toBe('Reviews waiting: 0')
+  expect(lines[0]).toBe(' Reviews waiting: 0')
   expect(lines[1]).toEndWith('My PRs: 1 ▶')
   await ui.unmount()
 })
@@ -1028,7 +1029,7 @@ test('a failed My PRs search shows its reason under the review count', async ($,
   await settle()
   const ui = await $.ui.mount({ ...QUEUE_VIEW, surface: 'terminal' })
   const lines = await linesOf(ui)
-  expect(lines[1]).toBe('The My PRs check failed: gh did not answer (HTTP 502: bad gateway)')
+  expect(lines[1]).toBe(' The My PRs check failed: gh did not answer (HTTP 502: bad gateway)')
   await ui.unmount()
 })
 
@@ -1104,5 +1105,71 @@ test('My PRs draws every row, so the band scrolls instead of cutting the list', 
     [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12].map(n => `acme/app#${n}`),
   )
   expect(lines.some(line => line.includes('more are not shown'))).toBe(false)
+  await ui.unmount()
+})
+
+/** A session whose workspace is example/infra_config, recording each AID run and My PRs search. */
+async function scopeSession($: Parameters<Body>[0], on: On, store = new Map<string, unknown>()) {
+  const aid: string[][] = []
+  const searches: string[] = []
+  const queue = JSON.stringify({ ...JSON.parse(QUEUE), scope: { owners: ['example'] } })
+  on('command.register', () => ({ value: { command: 'pr-queue' } }))
+  on('clock.every', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  sharedCache(on, new Map(), { now: 1_000_000 }, true, {}, store)
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'git') return outputFor(e.argv, 'git@github.com:example/infra_config.git\n')
+    if (e.argv[0] === 'gh') searches.push(e.argv.find(arg => arg.startsWith('q='))!)
+    else aid.push([...e.argv])
+    return outputFor(e.argv, queue)
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/home/me/src/infra_config', surface: 'terminal', isInteractive: true })
+  await queueSwitch($, 'on')
+  await settle()
+  const ui = await $.ui.mount({ ...QUEUE_VIEW, surface: 'terminal' })
+  return { ui, store, aid, searches }
+}
+
+test('the scope buttons show beside each list while the eyes do, and a picked scope is kept and used', async ($, on) => {
+  const { ui, store, aid, searches } = await scopeSession($, on)
+  expect(searches.at(-1)).toBe('q=is:pr is:open draft:false archived:false author:@me user:example sort:updated-desc')
+  expect(await ui.find({ type: 'Button', key: 'scope-repo' })).toBeFalsy()
+
+  await ui.press({ key: 'edit' })
+  let lines = await linesOf(ui)
+  expect(lines[0]).toStartWith(' [Repo] [Org] [All] Reviews waiting: 2')
+  expect(lines.at(-1)).toBe(' [Repo] [Org] [All] My PRs: 0')
+  expect((await ui.find({ type: 'Text', text: '[Org]' }))?.props).toMatchObject({ color: 'suggestion', bold: true })
+  expect((await ui.find({ type: 'Text', text: '[Repo]' }))?.props?.color).toBe('inactive')
+
+  // The repo scope keeps only the workspace's repository.
+  await ui.press({ key: 'scope-repo' })
+  await settle()
+  expect(store.get('scopes')).toEqual({ reviews: 'repo', mine: 'org' })
+  lines = await linesOf(ui)
+  expect(lines[0]).toContain('Reviews waiting: 1')
+  expect(await ui.find({ type: 'Button', key: A })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', key: B })).toBeFalsy()
+
+  await ui.press({ key: 'mine-scope-repo' })
+  await settle()
+  expect(searches.at(-1)).toBe('q=is:pr is:open draft:false archived:false author:@me repo:example/infra_config sort:updated-desc')
+
+  // The all scope names no owner, so AID and the My PRs search cover every repository.
+  await ui.press({ key: 'scope-all' })
+  await ui.press({ key: 'mine-scope-all' })
+  await settle()
+  expect(aid.at(-1)).toEqual(['AID.review-queue', '--json', '--workspace', '/'])
+  expect(searches.at(-1)).toBe('q=is:pr is:open draft:false archived:false author:@me sort:updated-desc')
+  expect(store.get('scopes')).toEqual({ reviews: 'all', mine: 'all' })
+  await ui.unmount()
+})
+
+test('a new session uses the scopes an earlier one kept', async ($, on) => {
+  const store = new Map<string, unknown>([['scopes', { reviews: 'all', mine: 'repo' }]])
+  const { ui, aid, searches } = await scopeSession($, on, store)
+  expect(aid[0]).toEqual(['AID.review-queue', '--json', '--workspace', '/'])
+  expect(searches[0]).toBe('q=is:pr is:open draft:false archived:false author:@me repo:example/infra_config sort:updated-desc')
   await ui.unmount()
 })
