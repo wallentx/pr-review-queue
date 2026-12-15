@@ -37,6 +37,12 @@
       "title": "Review command",
       "description": "The slash command, without its slash, that picking a pull request runs with owner/repo#N as its argument.",
       "default": "pr-review-queue:review"
+    },
+    "addressCommand": {
+      "type": "string",
+      "title": "Address command",
+      "description": "The slash command, without its slash, that a findings button on a My PRs row runs with owner/repo#N as its argument.",
+      "default": "pr-review-queue:address"
     }
   }
 }
