@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Activity, Choice, HiddenEntry, Queue, QueueItem, ReviewStatus } from '../types'
+import type { Activity, Choice, HiddenEntry, Mine, MineItem, Queue, QueueItem, ReviewStatus } from '../types'
 
 /** How often a new result is fetched when the refreshMinutes option is unset, and its bounds. */
 const DEFAULT_REFRESH_MINUTES = 2
@@ -22,6 +22,8 @@ const isEnabled = atom({ plugin: 'pr-review-queue', key: 'isEnabled' } as const,
 const isExpanded = atom({ plugin: 'pr-review-queue', key: 'isExpanded' } as const, false)
 // Change a tag when its value's fields change, so a stale stored value is dropped.
 const queue = atom({ plugin: 'pr-review-queue', key: 'queue' } as const, null, { shape: 'queue-2' })
+const mine = atom({ plugin: 'pr-review-queue', key: 'mine' } as const, null, { shape: 'mine-1' })
+const isMineExpanded = atom({ plugin: 'pr-review-queue', key: 'isMineExpanded' } as const, false)
 const statuses = atom({ plugin: 'pr-review-queue', key: 'statuses' } as const, {}, { shape: 'statuses-2' })
 const agents = atom({ plugin: 'pr-review-queue', key: 'agents' } as const, {}, { shape: 'agents-1' })
 const activity = atom({ plugin: 'pr-review-queue', key: 'activity' } as const, {}, { shape: 'activity-1' })
@@ -104,7 +106,7 @@ function widthOf(choice: Choice): number {
 }
 
 /** Keep rows in queue order, including previously hidden PRs that need a slot for restoring. */
-function layoutOf(items: QueueItem[], hiddenRefs: ReadonlySet<string>, hiddenOnOpen: readonly string[] | null) {
+function layoutOf<T extends QueueItem | MineItem>(items: T[], hiddenRefs: ReadonlySet<string>, hiddenOnOpen: readonly string[] | null) {
   const visible = items.filter(item => !hiddenRefs.has(refOf(item)))
   const eligible = hiddenOnOpen === null ? visible : items
   let rows = eligible.slice(0, MAX_ROWS)
@@ -211,7 +213,14 @@ function markerColor(state: ReviewStatus | undefined, doing: Activity | undefine
   }
 }
 
-type Config = { aidPath: string; owner: string; workspace: string; reviewCommand: string; refreshMinutes: number }
+type Config = {
+  aidPath: string
+  owner: string
+  workspace: string
+  reviewCommand: string
+  addressCommand: string
+  refreshMinutes: number
+}
 
 /** The refresh interval in minutes, held between the bounds; the default when unset or not a number. */
 function minutesOf(value: unknown): number {
@@ -235,6 +244,7 @@ function configOf(options: Record<string, unknown> | undefined): Config {
     owner: text('owner', ''),
     workspace: text('workspace', ''),
     reviewCommand: text('reviewCommand', 'pr-review-queue:review').replace(/^\//, ''),
+    addressCommand: text('addressCommand', 'pr-review-queue:address').replace(/^\//, ''),
     refreshMinutes: minutesOf(options?.refreshMinutes),
   }
 }
@@ -278,7 +288,7 @@ async function cachePathOf($: EngineInterface, key: string): Promise<string | un
 }
 
 /** What sessions with the same query share: the last result and who is fetching the next one. */
-type Shared = { fetchedAt?: number; result?: Queue; claimedBy?: string; claimedAt?: number }
+type Shared = { fetchedAt?: number; result?: Queue; mine?: Mine; claimedBy?: string; claimedAt?: number }
 
 let config: Config = configOf(undefined)
 let timer: { cancel: () => void } | undefined
@@ -389,10 +399,11 @@ async function check($: EngineInterface): Promise<void> {
     shared = {}
   }
   unreadableSince = undefined
-  if (shared.result && now - (shared.fetchedAt ?? 0) < pollMs()) {
+  // A file an older version wrote has no My PRs result, so it counts as stale.
+  if (shared.result && shared.mine && now - (shared.fetchedAt ?? 0) < pollMs()) {
     if (shared.fetchedAt !== lastSeen) {
       lastSeen = shared.fetchedAt ?? 0
-      await apply($, shared.result)
+      await apply($, shared.result, shared.mine)
     }
     return
   }
@@ -400,11 +411,11 @@ async function check($: EngineInterface): Promise<void> {
   await $.fs.write(path, JSON.stringify({ ...shared, claimedBy: holder, claimedAt: now }))
   await $.clock.sleep(CLAIM_SETTLE_MS)
   if ((await readShared($, path))?.claimedBy !== holder) return
-  const result = await fetchQueue($)
+  const { result, mine } = await fetchAll($)
   const fetchedAt = await $.clock.now()
-  await $.fs.write(path, JSON.stringify({ fetchedAt, result } satisfies Shared))
+  await $.fs.write(path, JSON.stringify({ fetchedAt, result, mine } satisfies Shared))
   lastSeen = fetchedAt
-  await apply($, result)
+  await apply($, result, mine)
 }
 
 /**
@@ -416,15 +427,29 @@ async function poll($: EngineInterface): Promise<void> {
   const now = await $.clock.now()
   if (lastSeen !== 0 && now - lastSeen < pollMs()) return
   lastSeen = now
-  await apply($, await fetchQueue($))
+  const { result, mine } = await fetchAll($)
+  await apply($, result, mine)
 }
 
-async function fetchQueue($: EngineInterface): Promise<Queue> {
+/** Both lists: the review queue first, since its scope names the owners My PRs searches. */
+async function fetchAll($: EngineInterface): Promise<{ result: Queue; mine: Mine }> {
+  const { result, owners } = await fetchQueue($)
+  if (owners === undefined) {
+    return { result, mine: { kind: 'error', reason: 'the review queue check did not report its owners' } }
+  }
+  return { result, mine: await fetchMine($, owners) }
+}
+
+async function fetchQueue($: EngineInterface): Promise<{ result: Queue; owners?: string[] }> {
   let result: Queue
+  let owners: string[] | undefined
   try {
     // Exit 3 still prints valid JSON, so the exit code is not checked here.
     const { stdout } = await $.process.run(queueArgv(config), { timeoutMs: 120_000 })
     const data = JSON.parse(stdout)
+    // My PRs searches the same owners. An empty list means AID searched every repository.
+    const scope = data?.scope?.owners
+    owners = Array.isArray(scope) ? scope.filter((o: unknown): o is string => typeof o === 'string' && OWNER_RE.test(o)) : []
     const status = data?.sources?.search?.status
     if (status !== 'ok') {
       result = { kind: 'error', reason: `search status is ${String(status)}` }
@@ -442,17 +467,213 @@ async function fetchQueue($: EngineInterface): Promise<Queue> {
     const detail = err instanceof Error ? err.message.slice(0, 80) : 'the command failed'
     result = { kind: 'error', reason: `${config.aidPath} did not run (${detail})` }
   }
-  return result
+  return { result, owners }
+}
+
+const OWNER_RE = /^[A-Za-z0-9_.-]+$/
+/** The most of my pull requests one check lists, and the review threads read per pull request. */
+const MAX_MINE = 25
+const MAX_THREADS = 100
+/** The most review texts one check sends to the model; the rest count as findings until a later check. */
+const MAX_VERDICTS = 10
+/** Review texts are cut to this many characters before the model reads them. */
+const MAX_BODY = 4000
+const VERDICTS_KEY = 'reviewVerdicts'
+/** The most verdicts the store keeps, newest last. */
+const MAX_STORED_VERDICTS = 500
+
+const MINE_QUERY = `query($q: String!) {
+  search(query: $q, type: ISSUE, first: ${MAX_MINE}) {
+    issueCount
+    nodes {
+      ... on PullRequest {
+        number title isDraft mergeable mergeStateStatus reviewDecision
+        repository { nameWithOwner }
+        author { login }
+        commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
+        reviews(last: 30) { nodes { id state submittedAt author { __typename login } } }
+        reviewThreads(last: ${MAX_THREADS}) {
+          totalCount
+          nodes { id isResolved isOutdated comments(first: 1) { nodes { author { login } } } }
+        }
+      }
+    }
+  }
+}`
+
+const BODIES_QUERY = `query($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequestReview { id body } } }`
+
+const VERDICT_SCHEMA = {
+  type: 'object',
+  properties: { hasFindings: { type: 'boolean' } },
+  required: ['hasFindings'],
+  additionalProperties: false,
+}
+
+/** The search for my open pull requests in the owners the review queue searches. */
+function mineSearch(owners: readonly string[]): string {
+  return ['is:pr', 'is:open', 'archived:false', 'author:@me', ...owners.map(o => `user:${o}`), 'sort:updated-desc'].join(' ')
+}
+
+async function ghGraphql($: EngineInterface, args: string[]): Promise<any> {
+  const { exitCode, stdout, stderr } = await $.process.run(['gh', 'api', 'graphql', ...args], { timeoutMs: 60_000 })
+  if (exitCode !== 0) throw new Error((stderr || stdout).trim().split('\n')[0] || `gh exited ${exitCode}`)
+  return JSON.parse(stdout)
+}
+
+/**
+ * Asks a small model whether one review's text asks the author for anything.
+ * Undefined means the call gave no verdict, and the review counts as a finding.
+ */
+async function verdictOf($: EngineInterface, body: string): Promise<boolean | undefined> {
+  const prompt = [
+    'A reviewer left the review below on a pull request.',
+    'Does it ask the author to change, fix, check or answer anything?',
+    'Praise, approval, a summary of the change and a notice from a tool do not count.',
+    'Reply with JSON only: {"hasFindings": true} or {"hasFindings": false}.',
+    '',
+    '<review>',
+    body.slice(0, MAX_BODY),
+    '</review>',
+  ].join('\n')
+  const reply = await $.model
+    .complete({ model: 'haiku', prompt, effort: 'low', maxTokens: 64, schema: VERDICT_SCHEMA, timeoutMs: 30_000 })
+    .catch(() => undefined)
+  if (!reply?.isAnswered) return undefined
+  const verdict = reply.text.match(/"hasFindings"\s*:\s*(true|false)/)?.[1]
+  return verdict === undefined ? undefined : verdict === 'true'
+}
+
+/** Verdicts already given, by review id; the store shares them across sessions. */
+async function loadVerdicts($: EngineInterface): Promise<Record<string, boolean>> {
+  const stored = await $.store.get(VERDICTS_KEY).catch(() => undefined)
+  return stored && typeof stored === 'object' && !Array.isArray(stored) ? { ...(stored as Record<string, boolean>) } : {}
+}
+
+/**
+ * My open pull requests with their merge state and open review findings. A
+ * finding is an unresolved review thread that is not outdated, a review that
+ * requests changes, or a person's review submitted after the head commit whose
+ * text a small model reads as asking for something. My own threads and
+ * reviews never count, and neither does the text of a bot's review, whose
+ * findings arrive as threads.
+ */
+async function fetchMine($: EngineInterface, owners: readonly string[]): Promise<Mine> {
+  try {
+    const data = await ghGraphql($, ['-f', `query=${MINE_QUERY}`, '-f', `q=${mineSearch(owners)}`])
+    const search = data?.data?.search
+    if (!search || !Array.isArray(search.nodes)) {
+      return { kind: 'error', reason: String(data?.errors?.[0]?.message ?? 'GitHub sent no search result').slice(0, 80) }
+    }
+    const prs = (search.nodes as any[]).filter(pr => typeof pr?.number === 'number' && REPO_RE.test(String(pr?.repository?.nameWithOwner)))
+    // Reviews whose text decides whether they count, by pull request.
+    const candidates = new Map<any, string[]>()
+    const found = new Map<any, string[]>()
+    let isComplete = Number(search.issueCount ?? 0) <= prs.length
+    for (const pr of prs) {
+      const me = pr.author?.login
+      const commit = pr.commits?.nodes?.[0]?.commit
+      const headAt = Date.parse(commit?.committedDate ?? '') || 0
+      const ids: string[] = []
+      const threads = pr.reviewThreads?.nodes ?? []
+      if (Number(pr.reviewThreads?.totalCount ?? 0) > threads.length) isComplete = false
+      for (const t of threads) {
+        if (!t?.isResolved && !t?.isOutdated && t?.comments?.nodes?.[0]?.author?.login !== me) ids.push(String(t.id))
+      }
+      const asked: string[] = []
+      for (const r of pr.reviews?.nodes ?? []) {
+        if (!r?.id || r.author?.login === me || (Date.parse(r.submittedAt ?? '') || 0) <= headAt) continue
+        if (r.state === 'CHANGES_REQUESTED') ids.push(String(r.id))
+        else if ((r.state === 'APPROVED' || r.state === 'COMMENTED') && r.author?.__typename === 'User') asked.push(String(r.id))
+      }
+      found.set(pr, ids)
+      candidates.set(pr, asked)
+    }
+    const verdicts = await loadVerdicts($)
+    const unknown = [...new Set([...candidates.values()].flat())].filter(id => !(id in verdicts))
+    if (unknown.length > 0) {
+      const bodies = await ghGraphql($, ['-f', `query=${BODIES_QUERY}`, ...unknown.flatMap(id => ['-f', `ids[]=${id}`])])
+        .then(d => (Array.isArray(d?.data?.nodes) ? (d.data.nodes as any[]) : []))
+        .catch(() => [])
+      let asked = 0
+      for (const node of bodies) {
+        if (typeof node?.id !== 'string') continue
+        const body = String(node.body ?? '').trim()
+        if (body === '') {
+          verdicts[node.id] = false
+          continue
+        }
+        if (asked >= MAX_VERDICTS) continue
+        asked++
+        const verdict = await verdictOf($, body)
+        if (verdict !== undefined) verdicts[node.id] = verdict
+      }
+      const kept = Object.entries(verdicts).slice(-MAX_STORED_VERDICTS)
+      await $.store.set(VERDICTS_KEY, Object.fromEntries(kept)).catch(() => undefined)
+    }
+    const items: MineItem[] = prs.map(pr => {
+      // A review with no verdict yet counts, so the button shows until the model says otherwise.
+      const ids = [...found.get(pr)!, ...candidates.get(pr)!.filter(id => verdicts[id] !== false)].sort()
+      return {
+        repo: String(pr.repository.nameWithOwner),
+        number: pr.number,
+        title: String(pr.title ?? ''),
+        isDraft: pr.isDraft === true,
+        mergeable: String(pr.mergeable ?? 'UNKNOWN'),
+        mergeState: String(pr.mergeStateStatus ?? 'UNKNOWN'),
+        reviewDecision: String(pr.reviewDecision ?? ''),
+        checks: String(pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? ''),
+        findings: ids.length,
+        findingsKey: ids.length === 0 ? '' : hashOf(ids.join(',')),
+      }
+    })
+    return { kind: 'ok', total: Number(search.issueCount ?? items.length), isComplete, items }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message.slice(0, 80) : 'unknown error'
+    return { kind: 'error', reason: `gh did not answer (${detail})` }
+  }
+}
+
+/**
+ * One word or two for whether a pull request can merge, and its color. Each
+ * blocker is named before the next, so a pull request with conflicts reads
+ * conflicts whatever its checks say.
+ */
+export function mergeStatusOf(item: MineItem): { label: string; tone: string } {
+  if (item.isDraft) return { label: 'draft', tone: 'inactive' }
+  if (item.mergeable === 'CONFLICTING' || item.mergeState === 'DIRTY') return { label: 'conflicts', tone: 'error' }
+  if (item.checks === 'FAILURE' || item.checks === 'ERROR') return { label: 'CI failing', tone: 'error' }
+  if (item.reviewDecision === 'CHANGES_REQUESTED') return { label: 'changes requested', tone: 'error' }
+  if (item.checks === 'PENDING' || item.checks === 'EXPECTED') return { label: 'CI running', tone: 'warning' }
+  if (item.reviewDecision === 'REVIEW_REQUIRED') return { label: 'needs approval', tone: 'warning' }
+  if (item.mergeState === 'BEHIND') return { label: 'behind base', tone: 'warning' }
+  if (item.mergeState === 'CLEAN' || item.mergeState === 'HAS_HOOKS' || item.mergeState === 'UNSTABLE') return { label: 'ready', tone: 'success' }
+  if (item.mergeState === 'BLOCKED') return { label: 'blocked', tone: 'error' }
+  return { label: 'checking', tone: 'inactive' }
 }
 
 /** Shows a result in this session. */
-async function apply($: EngineInterface, result: Queue): Promise<void> {
+async function apply($: EngineInterface, result: Queue, mineResult: Mine): Promise<void> {
   // A check that finishes after the queue was turned off is discarded.
   if (!(await read($, isEnabled))) return
+  const before = await read($, mine)
   await update($, queue, () => result)
+  await update($, mine, () => mineResult)
+  if (mineResult.kind === 'ok') {
+    // A finished attempt at a pull request's findings is forgotten once its
+    // findings change, so new findings show a fresh button and none show none.
+    const keys = new Map(before?.kind === 'ok' ? before.items.map(item => [refOf(item), item.findingsKey] as const) : [])
+    const status = await read($, statuses)
+    for (const item of mineResult.items) {
+      const ref = refOf(item)
+      const state = status[ref]
+      if (state === undefined || state === 'starting' || state === 'running') continue
+      if (item.findings === 0 || (keys.has(ref) && keys.get(ref) !== item.findingsKey)) await setStatus($, ref, undefined)
+    }
+  }
   if (result.kind === 'ok') {
-    // A PR the queue no longer lists drops its status, so a later re-request starts gray again.
-    const listed = new Set(result.items.map(refOf))
+    // A PR neither list shows drops its status, so a later re-request starts gray again.
+    const listed = new Set([...result.items, ...(mineResult.kind === 'ok' ? mineResult.items : [])].map(refOf))
     await update($, statuses, all =>
       Object.fromEntries(Object.entries(all).filter(([ref]) => listed.has(ref))),
     )
@@ -464,7 +685,7 @@ async function apply($: EngineInterface, result: Queue): Promise<void> {
     // A hidden pull request that no longer waits on a review (reviewed, merged,
     // closed) is forgotten. Only a complete list proves it is gone, and only
     // for the query that ran: another session's query lists other pull requests.
-    if (result.isComplete) {
+    if (result.isComplete && mineResult.kind === 'ok' && mineResult.isComplete) {
       const stored = await $.store.get(HIDDEN_KEY).catch(() => undefined)
       const before = stored === undefined ? await read($, hiddenAtom) : entriesOf(stored)
       const kept = before.filter(entry => (entry.query !== queryKey && entry.query !== '') || listed.has(entry.ref))
@@ -485,7 +706,9 @@ async function stopPolling($: EngineInterface): Promise<void> {
   timer?.cancel()
   timer = undefined
   await update($, queue, () => null)
+  await update($, mine, () => null)
   await update($, isExpanded, () => false)
+  await update($, isMineExpanded, () => false)
   await update($, hiddenAtEditStart, () => null)
   await syncPulse($)
 }
@@ -545,7 +768,8 @@ async function reconcile($: EngineInterface): Promise<void> {
 async function syncPulse($: EngineInterface): Promise<void> {
   const isRunning = Object.values(await read($, statuses)).includes('running')
   const q = await read($, queue)
-  const hasControls = q?.kind === 'ok' && (q.total > 0 || q.items.length > 0)
+  const m = await read($, mine)
+  const hasControls = (q?.kind === 'ok' && q.items.length > 0) || (m?.kind === 'ok' && m.items.length > 0)
   const needed = isRunning || hasControls
   reconcileOnPulse = isRunning
   if (needed && pulse === undefined) {
@@ -646,7 +870,7 @@ export const register: Register = (on, options) => {
 
   // A review started from the queue or typed by hand marks its PRs yellow.
   on('command.run', async ($, e, next) => {
-    if (e.command === config.reviewCommand) await markStarting($, refsIn(e.args))
+    if (e.command === config.reviewCommand || e.command === config.addressCommand) await markStarting($, refsIn(e.args))
     return next(e)
   })
 
@@ -784,40 +1008,20 @@ export const register: Register = (on, options) => {
 
     // The first check has not finished, so the row says the queue is on and checking.
     const q = await read($, queue)
-    if (q === null) {
+    const m = await read($, mine)
+    if (q === null && m === null) {
       return <Text dimColor>Checking for reviews…</Text>
-    }
-
-    if (q.kind === 'error') {
-      return (
-        <Box>
-          <Text color="error">The PR review check failed: {q.reason}</Text>
-        </Box>
-      )
     }
 
     const status = await read($, statuses)
     const hiddenRefs = new Set((await read($, hiddenAtom)).map(entry => entry.ref))
     const hiddenOnOpen = await read($, hiddenAtEditStart)
     const editing = hiddenOnOpen !== null
-    const { visible, rows, notShown } = layoutOf(q.items, hiddenRefs, hiddenOnOpen)
-    // A posted review stays on its line with a check mark but no longer counts as waiting.
-    const posted = visible.filter(item => status[refOf(item)] === 'posted').length
-    const hiddenCount = q.items.length - visible.length
-    const total = Math.max(0, q.total - hiddenCount - posted)
     const tick = await read($, frame)
     const doing = await read($, activity)
-    // A queue with no pull requests still draws its count, so the row shows the
-    // queue is on. It has no list to show, so it has no toggle or edit control.
-    if (q.items.length === 0) {
-      return (
-        <Text color="warning">
-          Reviews waiting: 0{q.isComplete ? '' : ' (partial)'}
-        </Text>
-      )
-    }
-
     const expanded = await read($, isExpanded)
+    const mineExpanded = await read($, isMineExpanded)
+    const offered = await read($, choicesAtom)
     if (hoverColors === undefined) {
       const settings = await $.config.list().catch(() => [])
       hoverColors = hoverPalette(settings.find(setting => setting.key === 'theme')?.value)
@@ -828,87 +1032,100 @@ export const register: Register = (on, options) => {
     const hover = (scope: string, tone = 'text') => palette
       ? { scope, inverse: false, dimColor: false, color: (palette[tone] ?? palette.text!)[phase]! }
       : { scope, inverse: false, color: tone, dimColor: HOVER_FADE[phase]! >= 0.14 }
-    const editHover = hover('edit')
-    const listHover = hover('list')
-
-    const header = (
-      <Box key="header" flexDirection="row">
-        <Button
-          key="edit"
-          label={editing ? 'Hide PR visibility controls' : 'Show PR visibility controls'}
-          plain
-          hover={editHover}
-          onPress={async () => {
-            await update($, hiddenAtEditStart, () => editing ? null : [...hiddenRefs])
-            if (!editing) await update($, isExpanded, () => true)
-          }}
-        >
-          <Text bold hover={editHover}>{editing ? '' : ''}</Text>
-        </Button>
-        <Text key="edit-gap"> </Text>
-        {/* The rest of the line is the toggle, so a click anywhere on it shows or hides the list. */}
-        <Button
-          key="toggle"
-          label={expanded ? 'Hide the list' : 'Show the list'}
-          plain
-          hover={listHover}
-          onPress={async () => {
-            // Collapsing the list also leaves editing, since its controls are on the rows.
-            if (expanded) await update($, hiddenAtEditStart, () => null)
-            await update($, isExpanded, v => !v)
-          }}
-        >
-          <Text color="warning" hover={hover('list', 'warning')}>
-            Reviews waiting: {total}
-            {q.isComplete ? '' : ' (partial)'}{' '}
-          </Text>
-          <Text hover={listHover}>{expanded ? '▼' : '▶'}</Text>
-        </Button>
-      </Box>
-    )
-
-    if (!expanded) {
-      return header
-    }
-
     const columns = e.props.bodyColumns > 0 ? e.props.bodyColumns : 80
 
-    const offered = await read($, choicesAtom)
-
-    /** The title cut to the room a row leaves after its marker, its ref, and `used` more columns. */
-    const titleOf = (item: QueueItem, used: number) => {
-      // Marker and spaces take 3 columns, the edit control 2 more; one more keeps the row off the last column.
-      const room = columns - 4 - (editing ? 2 : 0) - Array.from(refOf(item)).length - used
-      return room >= 8 ? fit(item.title, room) : ''
+    /**
+     * A list's header: the control that shows every list's eyes, then the
+     * count, which is the toggle, so a click anywhere on it shows or hides the
+     * list. The review list's parts keep their unprefixed keys.
+     */
+    const headerOf = (prefix: string, text: string, isOpen: boolean, open: (isOpen: boolean) => Promise<void>) => {
+      const editHover = hover(`${prefix}edit`)
+      const listHover = hover(`${prefix}list`)
+      return (
+        <Box key={`${prefix}header`} flexDirection="row">
+          <Button
+            key={`${prefix}edit`}
+            label={editing ? 'Hide PR visibility controls' : 'Show PR visibility controls'}
+            plain
+            hover={editHover}
+            onPress={async () => {
+              await update($, hiddenAtEditStart, () => editing ? null : [...hiddenRefs])
+              if (!editing) await open(true)
+            }}
+          >
+            <Text bold hover={editHover}>{editing ? '' : ''}</Text>
+          </Button>
+          <Text key={`${prefix}edit-gap`}> </Text>
+          <Button
+            key={`${prefix}toggle`}
+            label={isOpen ? 'Hide the list' : 'Show the list'}
+            plain
+            hover={listHover}
+            onPress={async () => {
+              // Collapsing a list also leaves editing, since its controls are on the rows.
+              if (isOpen) await update($, hiddenAtEditStart, () => null)
+              await open(!isOpen)
+            }}
+          >
+            <Text color="warning" hover={hover(`${prefix}list`, 'warning')}>{`${text} `}</Text>
+            <Text hover={listHover}>{isOpen ? '▼' : '▶'}</Text>
+          </Button>
+        </Box>
+      )
     }
 
-    /** A row's marker, reference, and title. */
-    const body = (item: QueueItem, isHidden: boolean, title: string, scope?: string) => {
-      const ref = refOf(item)
-      const state = status[ref]
-      const marker = state === undefined || state === 'starting' ? '○' : state === 'posted' ? '✓' : '●'
-      if (isHidden) {
-        return <Text key="hidden-pr" color="inactive" strikethrough>{marker} {ref}{title ? ` ${title}` : ''}</Text>
+    /** The pull requests waiting on my review. */
+    const reviewSection = (): RenderChildren[] => {
+      if (q === null) return [<Text key="reviews-checking" dimColor>Checking for reviews…</Text>]
+      if (q.kind === 'error') return [<Text key="reviews-error" color="error">The PR review check failed: {q.reason}</Text>]
+      const partial = q.isComplete ? '' : ' (partial)'
+      // A queue with no pull requests still draws its count, so the row shows the
+      // queue is on. It has no list to show, so it has no toggle or edit control.
+      if (q.items.length === 0) return [<Text key="reviews-empty" color="warning">{`Reviews waiting: 0${partial}`}</Text>]
+      const { visible, rows, notShown } = layoutOf(q.items, hiddenRefs, hiddenOnOpen)
+      // A posted review stays on its line with a check mark but no longer counts as waiting.
+      const posted = visible.filter(item => status[refOf(item)] === 'posted').length
+      const hiddenCount = q.items.length - visible.length
+      const total = Math.max(0, q.total - hiddenCount - posted)
+      const header = headerOf('', `Reviews waiting: ${total}${partial}`, expanded, async isOpen => {
+        await update($, isExpanded, () => isOpen)
+      })
+      if (!expanded) return [header]
+
+      /** The title cut to the room a row leaves after its marker, its ref, and `used` more columns. */
+      const titleOf = (item: QueueItem, used: number) => {
+        // Marker and spaces take 3 columns, the edit control 2 more; one more keeps the row off the last column.
+        const room = columns - 4 - (editing ? 2 : 0) - Array.from(refOf(item)).length - used
+        return room >= 8 ? fit(item.title, room) : ''
       }
-      const [org, repo] = item.repo.split('/')
-      const runHover = (tone?: string) => scope === undefined ? undefined : hover(scope, tone)
-      const color = markerColor(state, doing[ref], tick)
-      // An array, since a Button holds strings and Text only, never a fragment's Box.
-      return [
-        <Text key="marker" color={color} hover={runHover(color)}>{marker}</Text>,
-        <Text key="gap"> </Text>,
-        <Text key="org" color="suggestion" hover={runHover('suggestion')}>{org}</Text>,
-        <Text key="slash" dimColor hover={runHover('inactive')}>/</Text>,
-        <Text key="repo" color="claude" hover={runHover('claude')}>{repo}</Text>,
-        <Text key="number" color="warning" hover={runHover('warning')}>#{item.number}</Text>,
-        title ? <Text key="title" hover={runHover()}> {title}</Text> : null,
-      ]
-    }
 
-    return (
-      <Box flexDirection="column">
-        {header}
-        {rows.map((item, rowIndex) => {
+      /** A row's marker, reference, and title. */
+      const body = (item: QueueItem, isHidden: boolean, title: string, scope?: string) => {
+        const ref = refOf(item)
+        const state = status[ref]
+        const marker = state === undefined || state === 'starting' ? '○' : state === 'posted' ? '✓' : '●'
+        if (isHidden) {
+          return <Text key="hidden-pr" color="inactive" strikethrough>{marker} {ref}{title ? ` ${title}` : ''}</Text>
+        }
+        const [org, repo] = item.repo.split('/')
+        const runHover = (tone?: string) => scope === undefined ? undefined : hover(scope, tone)
+        const color = markerColor(state, doing[ref], tick)
+        // An array, since a Button holds strings and Text only, never a fragment's Box.
+        return [
+          <Text key="marker" color={color} hover={runHover(color)}>{marker}</Text>,
+          <Text key="gap"> </Text>,
+          <Text key="org" color="suggestion" hover={runHover('suggestion')}>{org}</Text>,
+          <Text key="slash" dimColor hover={runHover('inactive')}>/</Text>,
+          <Text key="repo" color="claude" hover={runHover('claude')}>{repo}</Text>,
+          <Text key="number" color="warning" hover={runHover('warning')}>#{item.number}</Text>,
+          title ? <Text key="title" hover={runHover()}> {title}</Text> : null,
+        ]
+      }
+
+      return [
+        header,
+        ...rows.map((item, rowIndex) => {
           const ref = refOf(item)
           const state = status[ref]
           const isHidden = hiddenRefs.has(ref)
@@ -984,9 +1201,99 @@ export const register: Register = (on, options) => {
               {choices.length > 0 && title ? <Text key="title"> {title}</Text> : null}
             </Box>
           )
-        })}
-        {notShown > 0 ? <Text dimColor>{notShown} more are not shown.</Text> : null}
-      </Box>
-    )
+        }),
+        notShown > 0 ? <Text key="reviews-more" dimColor>{notShown} more are not shown.</Text> : null,
+      ]
+    }
+
+    /** My own open pull requests, each with its merge status and a button for open review findings. */
+    const mineSection = (): RenderChildren[] => {
+      if (m === null) return [<Text key="mine-checking" dimColor>Checking your pull requests…</Text>]
+      if (m.kind === 'error') return [<Text key="mine-error" color="error">The My PRs check failed: {m.reason}</Text>]
+      const partial = m.isComplete ? '' : ' (partial)'
+      if (m.items.length === 0) return [<Text key="mine-empty" color="warning">{`My PRs: 0${partial}`}</Text>]
+      const { visible, rows, notShown } = layoutOf(m.items, hiddenRefs, hiddenOnOpen)
+      const total = Math.max(0, m.total - (m.items.length - visible.length))
+      const header = headerOf('mine-', `My PRs: ${total}${partial}`, mineExpanded, async isOpen => {
+        await update($, isMineExpanded, () => isOpen)
+      })
+      if (!mineExpanded) return [header]
+      return [
+        header,
+        ...rows.map((item, rowIndex) => {
+          const ref = refOf(item)
+          const isHidden = hiddenRefs.has(ref)
+          const merge = mergeStatusOf(item)
+          const state = status[ref]
+          const isBusy = state === 'starting' || state === 'running'
+          const hasFindings = !isHidden && item.findings > 0
+          const findingsText = `${item.findings} finding${item.findings === 1 ? '' : 's'}`
+          // The marker, spaces and edit control as a review row counts them, the status word, and the bracketed button.
+          const used = 1 + Array.from(merge.label).length + (hasFindings ? 3 + findingsText.length : 0)
+          const room = columns - 4 - (editing ? 2 : 0) - Array.from(ref).length - used
+          const title = room >= 8 ? fit(item.title, room) : ''
+          const eyeHover = hover(`mine-eye-${rowIndex}`)
+          const scope = `findings-${rowIndex}`
+          const findingsColor = state === undefined ? 'warning' : markerColor(state, doing[ref], tick)
+          const [org, repo] = item.repo.split('/')
+          return (
+            <Box key={`mine-row-${ref}`} flexDirection="row">
+              {editing ? (
+                <Button
+                  key={`visibility-${ref}`}
+                  label={`${isHidden ? 'Show' : 'Hide'} ${ref}`}
+                  plain
+                  hover={eyeHover}
+                  onPress={() => setHidden($, ref, !isHidden)}
+                >
+                  <Text hover={eyeHover}>{isHidden ? EYE_CLOSED : EYE}</Text>
+                </Button>
+              ) : null}
+              {editing ? <Text key="visibility-gap"> </Text> : null}
+              {isHidden ? (
+                <Text key="hidden-pr" color="inactive" strikethrough>{`● ${ref} ${merge.label}${title ? ` ${title}` : ''}`}</Text>
+              ) : (
+                [
+                  <Text key="marker" color={merge.tone}>●</Text>,
+                  <Text key="gap"> </Text>,
+                  <Text key="org" color="suggestion">{org}</Text>,
+                  <Text key="slash" dimColor>/</Text>,
+                  <Text key="repo" color="claude">{repo}</Text>,
+                  <Text key="number" color="warning">#{item.number}</Text>,
+                  <Text key="merge" color={merge.tone}>{` ${merge.label}`}</Text>,
+                ]
+              )}
+              {hasFindings ? <Text key="findings-gap"> </Text> : null}
+              {hasFindings && isBusy ? <Text key="findings-busy" color={findingsColor}>{`[${findingsText}]`}</Text> : null}
+              {hasFindings && !isBusy ? (
+                <Button
+                  key={`findings-${ref}`}
+                  label={`Address the review findings on ${ref}`}
+                  plain
+                  hover={hover(scope)}
+                  onPress={async () => {
+                    await markStarting($, [ref])
+                    // The command queues a model turn that outlasts the press budget, so it is not awaited.
+                    void $.command.run({ command: config.addressCommand, args: ref }).catch(err =>
+                      $.ui.toast(`Could not start on the findings of ${ref}: ${err instanceof Error ? err.message.slice(0, 80) : 'unknown error'}`),
+                    )
+                  }}
+                >
+                  {[
+                    <Text key="open" color={BRACKET_COLOR} hover={hover(scope, BRACKET_COLOR)}>[</Text>,
+                    <Text key="label" color={findingsColor} hover={hover(scope, findingsColor)}>{findingsText}</Text>,
+                    <Text key="close" color={BRACKET_COLOR} hover={hover(scope, BRACKET_COLOR)}>]</Text>,
+                  ]}
+                </Button>
+              ) : null}
+              {title && !isHidden ? <Text key="title"> {title}</Text> : null}
+            </Box>
+          )
+        }),
+        notShown > 0 ? <Text key="mine-more" dimColor>{notShown} more are not shown.</Text> : null,
+      ]
+    }
+
+    return <Box flexDirection="column">{[...reviewSection(), ...mineSection()]}</Box>
   })
 }

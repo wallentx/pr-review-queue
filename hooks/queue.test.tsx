@@ -25,6 +25,20 @@ const QUEUE = JSON.stringify({
   ],
 })
 
+/** No pull requests of my own: what gh answers the My PRs search with unless a test says otherwise. */
+const NO_MINE = JSON.stringify({ data: { search: { issueCount: 0, nodes: [] } } })
+
+/** A process.run answer: AID.review-queue's JSON, or for a gh call the My PRs search's. */
+function outputFor(argv: readonly string[], stdout: string, mineOut = NO_MINE) {
+  const out = argv[0] === 'gh' ? mineOut : stdout
+  return { value: { exitCode: 0, stdout: out, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+}
+
+/** Records the AID.review-queue runs a test counts, leaving out the My PRs search. */
+function recordAid(ran: string[][], argv: readonly string[]): void {
+  if (argv[0] !== 'gh') ran.push([...argv])
+}
+
 type Body = Extract<Parameters<typeof test>[1], (...args: any[]) => unknown>
 type On = Parameters<Body>[1]
 
@@ -97,9 +111,7 @@ async function reviewSession(
   const started: string[] = []
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   sharedCache(on)
-  on('process.run', () => ({
-    value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
-  }))
+  on('process.run', (_, e) => outputFor(e.argv, QUEUE))
   on('clock.every', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
   on('agent.list', () => ({ value: agentList as never }))
@@ -252,10 +264,7 @@ for (const [name, options, argv] of [
     on('command.register', () => ({ value: { command: 'pr-queue' } }))
     on('clock.every', () => ({ value: undefined }))
     sharedCache(on)
-    on('process.run', (_, e) => {
-      ran.push([...e.argv])
-      return { value: { exitCode: 0, stdout: EMPTY, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-    })
+    on('process.run', (_, e) => (recordAid(ran, e.argv), outputFor(e.argv, EMPTY)))
     on('session.start', (_, e) => ({ cwd: e.cwd }))
 
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -270,7 +279,7 @@ test('the row says the queue is checking until its first result arrives', async 
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   const files = sharedCache(on)
-  on('process.run', () => ({ value: { exitCode: 0, stdout: EMPTY, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => outputFor(e.argv, EMPTY))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -291,7 +300,7 @@ test('an empty queue draws a zero count without a list toggle', async ($, on) =>
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   sharedCache(on)
-  on('process.run', () => ({ value: { exitCode: 0, stdout: EMPTY, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => outputFor(e.argv, EMPTY))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -308,7 +317,7 @@ test('a new session starts off even when an older version stored the queue as on
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   sharedCache(on, new Map(), { now: 1_000_000 }, true, {}, new Map([['isEnabled', true]]))
-  on('process.run', (_, e) => (ran.push([...e.argv]), { value: { exitCode: 0, stdout: EMPTY, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => (recordAid(ran, e.argv), outputFor(e.argv, EMPTY)))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -322,7 +331,7 @@ test('a session shows a fresh result another session fetched, without running AI
   on('clock.every', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
   const files = sharedCache(on)
-  on('process.run', (_, e) => (ran.push([...e.argv]), { value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => (recordAid(ran, e.argv), outputFor(e.argv, QUEUE)))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   // A first session fetches and writes the shared file.
@@ -349,7 +358,7 @@ test('a session waits while another session holds the claim to fetch', async ($,
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   const files = sharedCache(on)
-  on('process.run', (_, e) => (ran.push([...e.argv]), { value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => (recordAid(ran, e.argv), outputFor(e.argv, QUEUE)))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -370,7 +379,7 @@ test('a session takes over a claim older than the fetch timeout', async ($, on) 
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   const files = sharedCache(on)
-  on('process.run', (_, e) => (ran.push([...e.argv]), { value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => (recordAid(ran, e.argv), outputFor(e.argv, QUEUE)))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -392,7 +401,7 @@ test('a cache directory that cannot be written leaves the session checking on it
   on('clock.every', () => ({ value: undefined }))
   on('ui.toast', (_, e) => (toasts.push(String(e.text)), { value: undefined }))
   sharedCache(on, new Map(), { now: 1_000_000 }, false)
-  on('process.run', (_, e) => (ran.push([...e.argv]), { value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => (recordAid(ran, e.argv), outputFor(e.argv, QUEUE)))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -411,7 +420,7 @@ test('a shared file left truncated is written over after a minute', async ($, on
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   const files = sharedCache(on, new Map(), clock)
-  on('process.run', (_, e) => (ran.push([...e.argv]), { value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => (recordAid(ran, e.argv), outputFor(e.argv, QUEUE)))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -440,7 +449,7 @@ test('sessions signed in to GitHub differently keep separate results', async ($,
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   const files = sharedCache(on, new Map(), { now: 1_000_000 }, true, env)
-  on('process.run', (_, e) => (ran.push([...e.argv]), { value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => (recordAid(ran, e.argv), outputFor(e.argv, QUEUE)))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -464,7 +473,7 @@ test('the sidebar eyes toggle visibility in place and hidden rows disappear when
   on('clock.every', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
   sharedCache(on, new Map(), { now: 1_000_000 }, true, {}, store)
-  on('process.run', () => ({ value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => outputFor(e.argv, QUEUE))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -506,8 +515,9 @@ test('the sidebar eyes toggle visibility in place and hidden rows disappear when
   await ui.press({ key: 'edit' })
   lines = await linesOf(ui)
   expect(lines[0]).toStartWith(' Reviews waiting: 1')
-  expect(lines).toHaveLength(2)
+  expect(lines).toHaveLength(3)
   expect(lines[1]).toStartWith('○ FarmGPU/onepass-client#31 ')
+  expect(lines[2]).toBe('My PRs: 0')
   expect(await ui.find({ type: 'Button', key: eyeB })).toBeFalsy()
 
   await ui.press({ key: 'edit' })
@@ -526,7 +536,7 @@ test('a hidden pull request that stops waiting for review is forgotten', async (
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   sharedCache(on, new Map(), { now: 1_000_000 }, true, {}, store)
-  on('process.run', () => ({ value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => outputFor(e.argv, QUEUE))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -540,7 +550,7 @@ test('a queue whose every pull request is hidden still draws its line', async ($
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   sharedCache(on, new Map(), { now: 1_000_000 }, true, {}, store)
-  on('process.run', () => ({ value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => outputFor(e.argv, QUEUE))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -596,7 +606,7 @@ test('each clickable control has its own brightness pulse before any review star
   on('env.get', () => ({ value: undefined }))
   on('tool.register', () => ({ value: { tool: 'mcp__pr-review-queue__offer_choices' } }))
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => outputFor(e.argv, QUEUE))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await queueSwitch($, 'on')
@@ -706,7 +716,7 @@ test("a complete check forgets only hidden pull requests its own query hid", asy
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   sharedCache(on, new Map(), { now: 1_000_000 }, true, {}, store)
-  on('process.run', () => ({ value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => outputFor(e.argv, QUEUE))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -722,7 +732,8 @@ test('the list stays drawn after every listed pull request was posted', async ($
   await settle()
   const lines = await linesOf(ui)
   expect(lines[0]).toContain('Reviews waiting: 0')
-  expect(lines.slice(1).map(line => line.slice(0, 2))).toEqual(['✓ ', '✓ '])
+  expect(lines.slice(1, -1).map(line => line.slice(0, 2))).toEqual(['✓ ', '✓ '])
+  expect(lines.at(-1)).toBe('My PRs: 0')
   await ui.unmount()
 })
 
@@ -733,7 +744,7 @@ test('a hidden row beyond the nine-row limit keeps its place while its eye is to
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   sharedCache(on, new Map(), { now: 1_000_000 }, true, {}, store)
-  on('process.run', () => ({ value: { exitCode: 0, stdout: many, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => outputFor(e.argv, many))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -760,7 +771,7 @@ test('offering buttons opens a collapsed list, and a pull request the list does 
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   sharedCache(on, new Map(), { now: 1_000_000 }, true, {}, store)
-  on('process.run', () => ({ value: { exitCode: 0, stdout: many, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => outputFor(e.argv, many))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
@@ -790,7 +801,7 @@ async function refreshSession($: Parameters<Body>[0], on: On) {
   on('clock.every', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
   sharedCache(on, new Map(), clock)
-  on('process.run', (_, e) => (ran.push([...e.argv]), { value: { exitCode: 0, stdout: QUEUE, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_, e) => (recordAid(ran, e.argv), outputFor(e.argv, QUEUE)))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const answer = (await queueSwitch($, 'on')) as { text: string }
@@ -820,4 +831,183 @@ test('the refreshMinutes option sets how often the queue fetches', { options: { 
   expect(fetches()).toBe(1)
   expect(await after(6 * 60_000)).toBe(1)
   expect(await after(5 * 60_000)).toBe(2)
+})
+
+/** One of my pull requests as the My PRs search returns it; a test overrides the fields it is about. */
+function minePr(number: number, extra: Record<string, unknown> = {}) {
+  return {
+    number,
+    title: `Mine ${number}`,
+    isDraft: false,
+    mergeable: 'MERGEABLE',
+    mergeStateStatus: 'CLEAN',
+    reviewDecision: 'APPROVED',
+    repository: { nameWithOwner: 'acme/app' },
+    author: { login: 'me' },
+    commits: { nodes: [{ commit: { committedDate: '2026-12-01T00:00:00Z', statusCheckRollup: { state: 'SUCCESS' } } }] },
+    reviews: { nodes: [] },
+    reviewThreads: { totalCount: 0, nodes: [] },
+    ...extra,
+  }
+}
+
+const AFTER_HEAD = '2026-12-02T00:00:00Z'
+const BEFORE_HEAD = '2026-11-30T00:00:00Z'
+
+/**
+ * A session with the queue on, an empty review queue scoped to acme, and my
+ * pull requests from `prs`. Review texts come from `bodies` by id, and the
+ * model reads any text containing "fix" as a finding.
+ */
+async function mineSession($: Parameters<Body>[0], on: On, prs: unknown[], bodies: Record<string, string> = {}) {
+  const store = new Map<string, unknown>()
+  const ghCalls: string[][] = []
+  const asked: string[] = []
+  const started: string[] = []
+  const queue = JSON.stringify({ scope: { owners: ['acme'] }, summary: { total: 0 }, sources: { search: { status: 'ok' } }, complete: true, items: [] })
+  on('command.register', () => ({ value: { command: 'pr-queue' } }))
+  on('clock.every', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  sharedCache(on, new Map(), { now: 1_000_000 }, true, {}, store)
+  on('process.run', (_, e) => {
+    if (e.argv[0] !== 'gh') return outputFor(e.argv, queue)
+    ghCalls.push([...e.argv])
+    if (e.argv.some(arg => arg.startsWith('query=query($ids'))) {
+      const ids = e.argv.filter(arg => arg.startsWith('ids[]=')).map(arg => arg.slice('ids[]='.length))
+      return outputFor(e.argv, '', JSON.stringify({ data: { nodes: ids.map(id => ({ id, body: bodies[id] ?? '' })) } }))
+    }
+    return outputFor(e.argv, '', JSON.stringify({ data: { search: { issueCount: prs.length, nodes: prs } } }))
+  })
+  on('model.complete', (_, e) => {
+    asked.push(e.prompt)
+    return { value: { isAnswered: true, text: JSON.stringify({ hasFindings: /fix/i.test(e.prompt.split('<review>')[1] ?? '') }), usage: { input_tokens: 1, output_tokens: 1 }, model: 'haiku' } as never }
+  })
+  on('command.run', { command: 'pr-review-queue:address' }, (_, e) => {
+    started.push(e.args)
+    return { text: '' }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await queueSwitch($, 'on')
+  await settle()
+  const ui = await $.ui.mount({ ...QUEUE_VIEW, surface: 'terminal' })
+  return { ui, store, ghCalls, asked, started }
+}
+
+test('My PRs searches my open pull requests in the owners the review queue reports', async ($, on) => {
+  const { ui, ghCalls } = await mineSession($, on, [minePr(1)])
+  expect(ghCalls[0]).toContain('q=is:pr is:open archived:false author:@me user:acme sort:updated-desc')
+  const lines = await linesOf(ui)
+  expect(lines[0]).toBe('Reviews waiting: 0')
+  expect(lines[1]).toEndWith('My PRs: 1 ▶')
+  await ui.unmount()
+})
+
+test('each of my pull requests shows whether it can merge', async ($, on) => {
+  const prs = [
+    minePr(1),
+    minePr(2, { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }),
+    minePr(3, { mergeStateStatus: 'BLOCKED', commits: { nodes: [{ commit: { committedDate: '2026-12-01T00:00:00Z', statusCheckRollup: { state: 'FAILURE' } } }] } }),
+    minePr(4, { mergeStateStatus: 'BLOCKED', reviewDecision: 'REVIEW_REQUIRED' }),
+    minePr(5, { isDraft: true, mergeStateStatus: 'DRAFT' }),
+  ]
+  const { ui } = await mineSession($, on, prs)
+  await ui.press({ key: 'mine-toggle' })
+  const lines = await linesOf(ui)
+  expect(lines.slice(2)).toEqual([
+    '● acme/app#1 ready Mine 1',
+    '● acme/app#2 conflicts Mine 2',
+    '● acme/app#3 CI failing Mine 3',
+    '● acme/app#4 needs approval Mine 4',
+    '● acme/app#5 draft Mine 5',
+  ])
+  const tones = (await ui.findAll({ type: 'Text', text: '●' })).map(node => node.props?.color)
+  expect(tones).toEqual(['success', 'error', 'error', 'warning', 'inactive'])
+  await ui.unmount()
+})
+
+test('open review threads from others count as findings, and the button runs the address command', async ($, on) => {
+  const thread = (id: string, login: string, extra: Record<string, unknown> = {}) =>
+    ({ id, isResolved: false, isOutdated: false, comments: { nodes: [{ author: { login } }] }, ...extra })
+  const prs = [
+    minePr(1, {
+      reviewThreads: {
+        totalCount: 4,
+        nodes: [thread('t1', 'alice'), thread('t2', 'alice', { isResolved: true }), thread('t3', 'alice', { isOutdated: true }), thread('t4', 'me')],
+      },
+    }),
+    minePr(2),
+  ]
+  const { ui, started } = await mineSession($, on, prs)
+  await ui.press({ key: 'mine-toggle' })
+  const lines = await linesOf(ui)
+  expect(lines[2]).toBe('● acme/app#1 ready [1 finding] Mine 1')
+  expect(lines[3]).toBe('● acme/app#2 ready Mine 2')
+  await ui.press({ key: 'findings-acme/app#1' })
+  await settle()
+  expect(started).toEqual(['acme/app#1'])
+  expect(await ui.find({ type: 'Button', key: 'findings-acme/app#1' })).toBeFalsy()
+  expect((await ui.find({ type: 'Text', text: '[1 finding]' }))?.props?.color).toBe('warning')
+  await ui.unmount()
+})
+
+test("a person's review after the head commit counts when the model reads it as asking for something", async ($, on) => {
+  const review = (id: string, state: string, submittedAt: string, typename = 'User', login = 'alice') =>
+    ({ id, state, submittedAt, author: { __typename: typename, login } })
+  const prs = [
+    minePr(1, { reviews: { nodes: [review('r1', 'APPROVED', AFTER_HEAD)] } }),
+    minePr(2, { reviews: { nodes: [review('r2', 'APPROVED', AFTER_HEAD)] } }),
+    minePr(3, { reviews: { nodes: [review('r3', 'COMMENTED', AFTER_HEAD, 'Bot', 'copilot-pull-request-reviewer')] } }),
+    minePr(4, { reviews: { nodes: [review('r4', 'APPROVED', BEFORE_HEAD)] } }),
+    minePr(5, { reviewDecision: 'CHANGES_REQUESTED', reviews: { nodes: [review('r5', 'CHANGES_REQUESTED', AFTER_HEAD)] } }),
+    minePr(6, { reviewDecision: 'CHANGES_REQUESTED', reviews: { nodes: [review('r6', 'CHANGES_REQUESTED', BEFORE_HEAD)] } }),
+  ]
+  const bodies = { r1: 'LGTM, but fix the typo in the README.', r2: 'LGTM', r3: 'Please fix everything.', r4: 'Please fix this.' }
+  const { ui, store, asked } = await mineSession($, on, prs, bodies)
+  await ui.press({ key: 'mine-toggle' })
+  const lines = await linesOf(ui)
+  expect(lines.slice(2)).toEqual([
+    '● acme/app#1 ready [1 finding] Mine 1',
+    '● acme/app#2 ready Mine 2',
+    '● acme/app#3 ready Mine 3',
+    '● acme/app#4 ready Mine 4',
+    // The band is 50 columns wide, so this row has no room left for its title.
+    '● acme/app#5 changes requested [1 finding]',
+    '● acme/app#6 changes requested Mine 6',
+  ])
+  // Only the two people's reviews after the head commit reach the model, and their verdicts are kept.
+  expect(asked).toHaveLength(2)
+  expect(store.get('reviewVerdicts')).toEqual({ r1: true, r2: false })
+  await ui.unmount()
+})
+
+test('a kept verdict is not asked again on the next check', async ($, on) => {
+  const prs = [minePr(1, { reviews: { nodes: [{ id: 'r1', state: 'APPROVED', submittedAt: AFTER_HEAD, author: { __typename: 'User', login: 'alice' } }] } })]
+  const { ui, asked } = await mineSession($, on, prs, { r1: 'Please fix the name.' })
+  expect(asked).toHaveLength(1)
+  await queueSwitch($, 'off')
+  await queueSwitch($, 'on')
+  await settle()
+  expect(asked).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('a failed My PRs search shows its reason under the review count', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'pr-queue' } }))
+  on('clock.every', () => ({ value: undefined }))
+  sharedCache(on)
+  on('process.run', (_, e) =>
+    e.argv[0] === 'gh'
+      ? { value: { exitCode: 1, stdout: '', stderr: 'HTTP 502: bad gateway', isStdoutTruncated: false, isStderrTruncated: false } }
+      : outputFor(e.argv, EMPTY),
+  )
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await queueSwitch($, 'on')
+  await settle()
+  const ui = await $.ui.mount({ ...QUEUE_VIEW, surface: 'terminal' })
+  const lines = await linesOf(ui)
+  expect(lines[1]).toBe('The My PRs check failed: gh did not answer (HTTP 502: bad gateway)')
+  await ui.unmount()
 })
