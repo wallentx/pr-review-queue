@@ -266,6 +266,43 @@ for (const [name, options, argv] of [
   })
 }
 
+test('the row says the queue is checking until its first result arrives', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'pr-queue' } }))
+  on('clock.every', () => ({ value: undefined }))
+  const files = sharedCache(on)
+  on('process.run', () => ({ value: { exitCode: 0, stdout: EMPTY, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  // Learn the file's name from a first fetch, then hand the claim to another session, so no result arrives.
+  await queueSwitch($, 'on')
+  await settle()
+  const path = [...files.keys()][0]!
+  files.set(path, JSON.stringify({ claimedBy: 'other-session', claimedAt: 1_000_000 }))
+  await queueSwitch($, 'off')
+  await queueSwitch($, 'on')
+  await settle()
+  const ui = await $.ui.mount({ ...QUEUE_VIEW, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Checking for reviews/ }))?.text).toBeTruthy()
+  await ui.unmount()
+})
+
+test('an empty queue draws a zero count without a list toggle', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'pr-queue' } }))
+  on('clock.every', () => ({ value: undefined }))
+  sharedCache(on)
+  on('process.run', () => ({ value: { exitCode: 0, stdout: EMPTY, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await queueSwitch($, 'on')
+  await settle()
+  const ui = await $.ui.mount({ ...QUEUE_VIEW, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Reviews waiting: 0/ }))?.text).toBeTruthy()
+  expect(await ui.find({ type: 'Button', key: 'toggle' })).toBeFalsy()
+  await ui.unmount()
+})
+
 test('a new session starts off even when an older version stored the queue as on', async ($, on) => {
   const ran: string[][] = []
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
