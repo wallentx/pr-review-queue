@@ -915,9 +915,9 @@ async function mineSession(
   return { ui, store, files, clock, ghCalls, asked, started, refetch }
 }
 
-test('My PRs searches my open pull requests in the owners the review queue reports', async ($, on) => {
+test('My PRs searches my open pull requests that are not drafts, in the owners the review queue reports', async ($, on) => {
   const { ui, ghCalls } = await mineSession($, on, [minePr(1)])
-  expect(ghCalls[0]).toContain('q=is:pr is:open archived:false author:@me user:acme sort:updated-desc')
+  expect(ghCalls[0]).toContain('q=is:pr is:open draft:false archived:false author:@me user:acme sort:updated-desc')
   const lines = await linesOf(ui)
   expect(lines[0]).toBe('Reviews waiting: 0')
   expect(lines[1]).toEndWith('My PRs: 1 ▶')
@@ -1086,4 +1086,23 @@ test('a long check renews its claim, and leaves the shared file to a session tha
   expect(onlyFile(files).claimedBy).toBe('other-session')
   expect(onlyFile(files).mine).toBeUndefined()
   await session.ui.unmount()
+})
+
+test('My PRs draws every row, so the band scrolls instead of cutting the list', async ($, on) => {
+  const prs = Array.from({ length: 12 }, (_, i) => minePr(i + 1))
+  const { ui } = await mineSession($, on, prs)
+  await ui.press({ key: 'mine-toggle' })
+  await ui.press({ key: 'mine-edit' })
+  await ui.press({ key: 'visibility-acme/app#11' })
+  let lines = await linesOf(ui)
+  expect(lines).toHaveLength(14)
+  expect(lines[12]).toContain('● acme/app#11 ')
+  await ui.press({ key: 'mine-edit' })
+  lines = await linesOf(ui)
+  expect(lines[1]).toEndWith('My PRs: 11 ▼')
+  expect(lines.slice(2).map(line => line.split(' ')[1])).toEqual(
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12].map(n => `acme/app#${n}`),
+  )
+  expect(lines.some(line => line.includes('more are not shown'))).toBe(false)
+  await ui.unmount()
 })

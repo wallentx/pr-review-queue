@@ -524,9 +524,9 @@ const VERDICT_SCHEMA = {
   additionalProperties: false,
 }
 
-/** The search for my open pull requests in the owners the review queue searches. */
+/** The search for my open pull requests that are not drafts, in the owners the review queue searches. */
 function mineSearch(owners: readonly string[]): string {
-  return ['is:pr', 'is:open', 'archived:false', 'author:@me', ...owners.map(o => `user:${o}`), 'sort:updated-desc'].join(' ')
+  return ['is:pr', 'is:open', 'draft:false', 'archived:false', 'author:@me', ...owners.map(o => `user:${o}`), 'sort:updated-desc'].join(' ')
 }
 
 async function ghGraphql($: EngineInterface, args: string[]): Promise<any> {
@@ -1234,7 +1234,10 @@ export const register: Register = (on, options) => {
       if (m.kind === 'error') return [<Text key="mine-error" color="error">The My PRs check failed: {m.reason}</Text>]
       const partial = m.isComplete ? '' : ' (partial)'
       if (m.items.length === 0) return [<Text key="mine-empty" color="warning">{`My PRs: 0${partial}`}</Text>]
-      const { visible, rows, notShown } = layoutOf(m.items, hiddenRefs, hiddenOnOpen)
+      // Every row is drawn, and the band scrolls when they outgrow it. While the
+      // eyes show, hidden rows keep their places so they can be brought back.
+      const visible = m.items.filter(item => !hiddenRefs.has(refOf(item)))
+      const rows = editing ? m.items : visible
       const total = Math.max(0, m.total - (m.items.length - visible.length))
       const header = headerOf('mine-', `My PRs: ${total}${partial}`, mineExpanded, async isOpen => {
         await update($, isMineExpanded, () => isOpen)
@@ -1314,7 +1317,6 @@ export const register: Register = (on, options) => {
             </Box>
           )
         }),
-        notShown > 0 ? <Text key="mine-more" dimColor>{notShown} more are not shown.</Text> : null,
       ]
     }
 
