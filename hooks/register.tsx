@@ -780,12 +780,13 @@ export const register: Register = (on, options) => {
     if (e.props.hasSurvey || !(await read($, isEnabled))) {
       return next(e)
     }
+    const { Box, Button, Text } = $.ui.resolve(e)
+
+    // The first check has not finished, so the row says the queue is on and checking.
     const q = await read($, queue)
     if (q === null) {
-      return next(e)
+      return <Text dimColor>Checking for reviews…</Text>
     }
-
-    const { Box, Button, Text } = $.ui.resolve(e)
 
     if (q.kind === 'error') {
       return (
@@ -806,11 +807,14 @@ export const register: Register = (on, options) => {
     const total = Math.max(0, q.total - hiddenCount - posted)
     const tick = await read($, frame)
     const doing = await read($, activity)
-    // A queue whose every pull request is hidden still draws its line, so the
-    // hidden ones can be brought back, and so does one whose every pull request
-    // was posted, so the checks stay until a later check drops them.
-    if (total === 0 && q.items.length === 0) {
-      return next(e)
+    // A queue with no pull requests still draws its count, so the row shows the
+    // queue is on. It has no list to show, so it has no toggle or edit control.
+    if (q.items.length === 0) {
+      return (
+        <Text color="warning">
+          Reviews waiting: 0{q.isComplete ? '' : ' (partial)'}
+        </Text>
+      )
     }
 
     const expanded = await read($, isExpanded)
