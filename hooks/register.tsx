@@ -411,9 +411,12 @@ async function check($: EngineInterface): Promise<void> {
   await $.fs.write(path, JSON.stringify({ ...shared, claimedBy: holder, claimedAt: now }))
   await $.clock.sleep(CLAIM_SETTLE_MS)
   if ((await readShared($, path))?.claimedBy !== holder) return
-  const { result, mine } = await fetchAll($)
+  const { result, mine } = await fetchAll($, () => renewClaim($, path))
   const fetchedAt = await $.clock.now()
-  await $.fs.write(path, JSON.stringify({ fetchedAt, result, mine } satisfies Shared))
+  // A session that took the claim over owns the next write, so this result is only shown here.
+  if ((await readShared($, path))?.claimedBy === holder) {
+    await $.fs.write(path, JSON.stringify({ fetchedAt, result, mine } satisfies Shared))
+  }
   lastSeen = fetchedAt
   await apply($, result, mine)
 }
@@ -431,13 +434,24 @@ async function poll($: EngineInterface): Promise<void> {
   await apply($, result, mine)
 }
 
+/** Moves a held claim's time forward, so a long check keeps it. */
+type Renew = () => Promise<void>
+
 /** Both lists: the review queue first, since its scope names the owners My PRs searches. */
-async function fetchAll($: EngineInterface): Promise<{ result: Queue; mine: Mine }> {
+async function fetchAll($: EngineInterface, renew: Renew = async () => {}): Promise<{ result: Queue; mine: Mine }> {
   const { result, owners } = await fetchQueue($)
   if (owners === undefined) {
     return { result, mine: { kind: 'error', reason: 'the review queue check did not report its owners' } }
   }
-  return { result, mine: await fetchMine($, owners) }
+  await renew()
+  return { result, mine: await fetchMine($, owners, renew) }
+}
+
+/** Renews this session's claim on the shared file, unless another session holds it now. */
+async function renewClaim($: EngineInterface, path: string): Promise<void> {
+  const shared = await readShared($, path)
+  if (shared?.claimedBy !== holder) return
+  await $.fs.write(path, JSON.stringify({ ...shared, claimedAt: await $.clock.now() }))
 }
 
 async function fetchQueue($: EngineInterface): Promise<{ result: Queue; owners?: string[] }> {
@@ -491,7 +505,7 @@ const MINE_QUERY = `query($q: String!) {
         repository { nameWithOwner }
         author { login }
         commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
-        reviews(last: 30) { nodes { id state submittedAt author { __typename login } } }
+        reviews(last: 30) { totalCount nodes { id state submittedAt updatedAt author { __typename login } } }
         reviewThreads(last: ${MAX_THREADS}) {
           totalCount
           nodes { id isResolved isOutdated comments(first: 1) { nodes { author { login } } } }
@@ -558,7 +572,7 @@ async function loadVerdicts($: EngineInterface): Promise<Record<string, boolean>
  * reviews never count, and neither does the text of a bot's review, whose
  * findings arrive as threads.
  */
-async function fetchMine($: EngineInterface, owners: readonly string[]): Promise<Mine> {
+async function fetchMine($: EngineInterface, owners: readonly string[], renew: Renew): Promise<Mine> {
   try {
     const data = await ghGraphql($, ['-f', `query=${MINE_QUERY}`, '-f', `q=${mineSearch(owners)}`])
     const search = data?.data?.search
@@ -566,8 +580,9 @@ async function fetchMine($: EngineInterface, owners: readonly string[]): Promise
       return { kind: 'error', reason: String(data?.errors?.[0]?.message ?? 'GitHub sent no search result').slice(0, 80) }
     }
     const prs = (search.nodes as any[]).filter(pr => typeof pr?.number === 'number' && REPO_RE.test(String(pr?.repository?.nameWithOwner)))
-    // Reviews whose text decides whether they count, by pull request.
-    const candidates = new Map<any, string[]>()
+    // Reviews whose text decides whether they count, by pull request. A verdict
+    // is kept under the review's id and its last edit, so an edited review is read again.
+    const candidates = new Map<any, { id: string; key: string }[]>()
     const found = new Map<any, string[]>()
     let isComplete = Number(search.issueCount ?? 0) <= prs.length
     for (const pr of prs) {
@@ -577,43 +592,50 @@ async function fetchMine($: EngineInterface, owners: readonly string[]): Promise
       const ids: string[] = []
       const threads = pr.reviewThreads?.nodes ?? []
       if (Number(pr.reviewThreads?.totalCount ?? 0) > threads.length) isComplete = false
+      if (Number(pr.reviews?.totalCount ?? 0) > (pr.reviews?.nodes?.length ?? 0)) isComplete = false
       for (const t of threads) {
         if (!t?.isResolved && !t?.isOutdated && t?.comments?.nodes?.[0]?.author?.login !== me) ids.push(String(t.id))
       }
-      const asked: string[] = []
+      const asked: { id: string; key: string }[] = []
       for (const r of pr.reviews?.nodes ?? []) {
         if (!r?.id || r.author?.login === me || (Date.parse(r.submittedAt ?? '') || 0) <= headAt) continue
         if (r.state === 'CHANGES_REQUESTED') ids.push(String(r.id))
-        else if ((r.state === 'APPROVED' || r.state === 'COMMENTED') && r.author?.__typename === 'User') asked.push(String(r.id))
+        else if ((r.state === 'APPROVED' || r.state === 'COMMENTED') && r.author?.__typename === 'User') {
+          asked.push({ id: String(r.id), key: `${r.id}@${r.updatedAt ?? r.submittedAt}` })
+        }
       }
       found.set(pr, ids)
       candidates.set(pr, asked)
     }
+    await renew()
     const verdicts = await loadVerdicts($)
-    const unknown = [...new Set([...candidates.values()].flat())].filter(id => !(id in verdicts))
-    if (unknown.length > 0) {
-      const bodies = await ghGraphql($, ['-f', `query=${BODIES_QUERY}`, ...unknown.flatMap(id => ['-f', `ids[]=${id}`])])
+    const unknown = new Map([...candidates.values()].flat().filter(c => !(c.key in verdicts)).map(c => [c.id, c.key]))
+    if (unknown.size > 0) {
+      const bodies = await ghGraphql($, ['-f', `query=${BODIES_QUERY}`, ...[...unknown.keys()].flatMap(id => ['-f', `ids[]=${id}`])])
         .then(d => (Array.isArray(d?.data?.nodes) ? (d.data.nodes as any[]) : []))
         .catch(() => [])
       let asked = 0
       for (const node of bodies) {
-        if (typeof node?.id !== 'string') continue
+        const key = typeof node?.id === 'string' ? unknown.get(node.id) : undefined
+        if (key === undefined) continue
         const body = String(node.body ?? '').trim()
         if (body === '') {
-          verdicts[node.id] = false
+          verdicts[key] = false
           continue
         }
         if (asked >= MAX_VERDICTS) continue
         asked++
+        // Each model call can take a while, so the claim is renewed before it.
+        await renew()
         const verdict = await verdictOf($, body)
-        if (verdict !== undefined) verdicts[node.id] = verdict
+        if (verdict !== undefined) verdicts[key] = verdict
       }
       const kept = Object.entries(verdicts).slice(-MAX_STORED_VERDICTS)
       await $.store.set(VERDICTS_KEY, Object.fromEntries(kept)).catch(() => undefined)
     }
     const items: MineItem[] = prs.map(pr => {
       // A review with no verdict yet counts, so the button shows until the model says otherwise.
-      const ids = [...found.get(pr)!, ...candidates.get(pr)!.filter(id => verdicts[id] !== false)].sort()
+      const ids = [...found.get(pr)!, ...candidates.get(pr)!.filter(c => verdicts[c.key] !== false).map(c => c.id)].sort()
       return {
         repo: String(pr.repository.nameWithOwner),
         number: pr.number,
@@ -1274,9 +1296,11 @@ export const register: Register = (on, options) => {
                   onPress={async () => {
                     await markStarting($, [ref])
                     // The command queues a model turn that outlasts the press budget, so it is not awaited.
-                    void $.command.run({ command: config.addressCommand, args: ref }).catch(err =>
-                      $.ui.toast(`Could not start on the findings of ${ref}: ${err instanceof Error ? err.message.slice(0, 80) : 'unknown error'}`),
-                    )
+                    void $.command.run({ command: config.addressCommand, args: ref }).catch(async err => {
+                      // A command that never started leaves the row red with its button, so it can be pressed again.
+                      await setStatus($, ref, 'failed')
+                      await $.ui.toast(`Could not start on the findings of ${ref}: ${err instanceof Error ? err.message.slice(0, 80) : 'unknown error'}`)
+                    })
                   }}
                 >
                   {[

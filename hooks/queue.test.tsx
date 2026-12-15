@@ -859,7 +859,18 @@ const BEFORE_HEAD = '2026-11-30T00:00:00Z'
  * pull requests from `prs`. Review texts come from `bodies` by id, and the
  * model reads any text containing "fix" as a finding.
  */
-async function mineSession($: Parameters<Body>[0], on: On, prs: unknown[], bodies: Record<string, string> = {}) {
+async function mineSession(
+  $: Parameters<Body>[0],
+  on: On,
+  prs: unknown[],
+  bodies: Record<string, string> = {},
+  {
+    onAsk,
+    failAddress,
+    files = new Map<string, string>(),
+    clock = { now: 1_000_000 },
+  }: { onAsk?: () => void; failAddress?: boolean; files?: Map<string, string>; clock?: { now: number } } = {},
+) {
   const store = new Map<string, unknown>()
   const ghCalls: string[][] = []
   const asked: string[] = []
@@ -868,7 +879,7 @@ async function mineSession($: Parameters<Body>[0], on: On, prs: unknown[], bodie
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
-  sharedCache(on, new Map(), { now: 1_000_000 }, true, {}, store)
+  sharedCache(on, files, clock, true, {}, store)
   on('process.run', (_, e) => {
     if (e.argv[0] !== 'gh') return outputFor(e.argv, queue)
     ghCalls.push([...e.argv])
@@ -879,11 +890,13 @@ async function mineSession($: Parameters<Body>[0], on: On, prs: unknown[], bodie
     return outputFor(e.argv, '', JSON.stringify({ data: { search: { issueCount: prs.length, nodes: prs } } }))
   })
   on('model.complete', (_, e) => {
+    onAsk?.()
     asked.push(e.prompt)
     return { value: { isAnswered: true, text: JSON.stringify({ hasFindings: /fix/i.test(e.prompt.split('<review>')[1] ?? '') }), usage: { input_tokens: 1, output_tokens: 1 }, model: 'haiku' } as never }
   })
   on('command.run', { command: 'pr-review-queue:address' }, (_, e) => {
     started.push(e.args)
+    if (failAddress) throw new Error('no session')
     return { text: '' }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -892,7 +905,14 @@ async function mineSession($: Parameters<Body>[0], on: On, prs: unknown[], bodie
   await queueSwitch($, 'on')
   await settle()
   const ui = await $.ui.mount({ ...QUEUE_VIEW, surface: 'terminal' })
-  return { ui, store, ghCalls, asked, started }
+  /** Moves the clock past the refresh interval and checks again. */
+  const refetch = async () => {
+    clock.now += 3 * 60_000
+    await queueSwitch($, 'off')
+    await queueSwitch($, 'on')
+    await settle()
+  }
+  return { ui, store, files, clock, ghCalls, asked, started, refetch }
 }
 
 test('My PRs searches my open pull requests in the owners the review queue reports', async ($, on) => {
@@ -978,17 +998,17 @@ test("a person's review after the head commit counts when the model reads it as 
   ])
   // Only the two people's reviews after the head commit reach the model, and their verdicts are kept.
   expect(asked).toHaveLength(2)
-  expect(store.get('reviewVerdicts')).toEqual({ r1: true, r2: false })
+  expect(store.get('reviewVerdicts')).toEqual({ [`r1@${AFTER_HEAD}`]: true, [`r2@${AFTER_HEAD}`]: false })
   await ui.unmount()
 })
 
 test('a kept verdict is not asked again on the next check', async ($, on) => {
   const prs = [minePr(1, { reviews: { nodes: [{ id: 'r1', state: 'APPROVED', submittedAt: AFTER_HEAD, author: { __typename: 'User', login: 'alice' } }] } })]
-  const { ui, asked } = await mineSession($, on, prs, { r1: 'Please fix the name.' })
+  const { ui, asked, ghCalls, refetch } = await mineSession($, on, prs, { r1: 'Please fix the name.' })
   expect(asked).toHaveLength(1)
-  await queueSwitch($, 'off')
-  await queueSwitch($, 'on')
-  await settle()
+  await refetch()
+  // The second check searched again and found the verdict kept.
+  expect(ghCalls.filter(argv => argv.some(arg => arg.startsWith('q=')))).toHaveLength(2)
   expect(asked).toHaveLength(1)
   await ui.unmount()
 })
@@ -1010,4 +1030,60 @@ test('a failed My PRs search shows its reason under the review count', async ($,
   const lines = await linesOf(ui)
   expect(lines[1]).toBe('The My PRs check failed: gh did not answer (HTTP 502: bad gateway)')
   await ui.unmount()
+})
+
+test('an edited review is read again', async ($, on) => {
+  const review = { id: 'r1', state: 'APPROVED', submittedAt: AFTER_HEAD, updatedAt: AFTER_HEAD, author: { __typename: 'User', login: 'alice' } }
+  const bodies: Record<string, string> = { r1: 'LGTM' }
+  const { ui, asked, refetch } = await mineSession($, on, [minePr(1, { reviews: { totalCount: 1, nodes: [review] } })], bodies)
+  await ui.press({ key: 'mine-toggle' })
+  expect((await linesOf(ui))[2]).toBe('● acme/app#1 ready Mine 1')
+  review.updatedAt = '2026-12-03T00:00:00Z'
+  bodies.r1 = 'LGTM, but please fix the name.'
+  await refetch()
+  await ui.press({ key: 'mine-toggle' })
+  expect(asked).toHaveLength(2)
+  expect((await linesOf(ui))[2]).toBe('● acme/app#1 ready [1 finding] Mine 1')
+  await ui.unmount()
+})
+
+test('a findings command that cannot start leaves the button to press again', async ($, on) => {
+  const thread = { id: 't1', isResolved: false, isOutdated: false, comments: { nodes: [{ author: { login: 'alice' } }] } }
+  const prs = [minePr(1, { reviewThreads: { totalCount: 1, nodes: [thread] } })]
+  const { ui, started } = await mineSession($, on, prs, {}, { failAddress: true })
+  await ui.press({ key: 'mine-toggle' })
+  await ui.press({ key: 'findings-acme/app#1' })
+  await settle()
+  expect(started).toEqual(['acme/app#1'])
+  expect(await ui.find({ type: 'Button', key: 'findings-acme/app#1' })).toBeTruthy()
+  expect((await ui.find({ type: 'Text', text: '1 finding' }))?.props?.color).toBe('error')
+  await ui.unmount()
+})
+
+test('a pull request with more reviews than one check reads makes the list partial', async ($, on) => {
+  const { ui } = await mineSession($, on, [minePr(1, { reviews: { totalCount: 31, nodes: [] } })])
+  expect((await linesOf(ui))[1]).toEndWith('My PRs: 1 (partial) ▶')
+  await ui.unmount()
+})
+
+test('a long check renews its claim, and leaves the shared file to a session that took it over', async ($, on) => {
+  const review = (id: string) => ({ id, state: 'APPROVED', submittedAt: AFTER_HEAD, author: { __typename: 'User', login: 'alice' } })
+  const prs = [minePr(1, { reviews: { totalCount: 2, nodes: [review('r1'), review('r2')] } })]
+  const claims: { claimedAt: number; now: number }[] = []
+  const files = new Map<string, string>()
+  const clock = { now: 1_000_000 }
+  const onAsk = () => {
+    const shared = onlyFile(files)
+    claims.push({ claimedAt: shared.claimedAt, now: clock.now })
+    clock.now += 100_000
+    // Another session takes the claim over while the second review is read.
+    if (claims.length === 2) files.set([...files.keys()][0]!, JSON.stringify({ claimedBy: 'other-session', claimedAt: clock.now }))
+  }
+  const session = await mineSession($, on, prs, { r1: 'Please fix A.', r2: 'Please fix B.' }, { onAsk, files, clock })
+  expect(claims).toHaveLength(2)
+  // Each model call starts with the claim renewed to that moment.
+  for (const claim of claims) expect(claim.claimedAt).toBe(claim.now)
+  expect(onlyFile(files).claimedBy).toBe('other-session')
+  expect(onlyFile(files).mine).toBeUndefined()
+  await session.ui.unmount()
 })
