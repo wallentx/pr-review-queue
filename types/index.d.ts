@@ -89,8 +89,8 @@ declare module 'claude-code' {
       frame: number
       /** Pull requests hidden with their visibility controls, also kept in the shared store. */
       hidden: Shaped<HiddenEntry[]>
-      /** Hidden refs given a slot when the visibility controls opened, or null while closed. */
-      hiddenAtEditStart: Shaped<string[] | null>
+      /** Hidden refs each list gave a slot when its controls opened, or null while they are closed. */
+      hiddenAtEditStart: Shaped<Record<keyof Lists, string[] | null>>
       /** The choice buttons the agent offered on each pull request, by PR. */
       choices: Shaped<Record<string, Choice[]>>
     }

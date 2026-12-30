@@ -54,6 +54,8 @@ Hover over a clickable control to see its text brighten and dim on a two-second 
 
 Click the bold **** to show a regular-weight Octicons eye beside each pull request. Click `` to mark a row hidden. Its eye changes to `` and its text turns gray with a strikethrough. Click `` to restore the row in place. Click **** to close the controls and hide the marked rows. Reopening **** shows their eyes again. The waiting count excludes hidden rows, and other open sessions pick up visibility changes within 30 seconds.
 
+Each list has its own sidebar button. Clicking it opens that list and shows the eyes and the `[Repo] [Org] [All]` scope buttons for that list only, and the other list stays as it is. Collapsing a list closes its controls.
+
 The list keeps its queue order. When you open the controls, the list reserves space for previously hidden pull requests within its nine-row limit so you can restore them. A hidden pull request that stops waiting for your review, because you posted one or it was merged or closed, is forgotten after the next complete check of the query that hid it. Sessions with a different owner, workspace, or GitHub account run a different query, so their checks leave it hidden. `/pr-queue unhide owner/repo#N` restores one pull request from the prompt, and `/pr-queue unhide` restores them all.
 
 | Marker | Meaning |

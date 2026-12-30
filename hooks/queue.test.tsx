@@ -619,8 +619,8 @@ test('each clickable control has its own brightness pulse before any review star
   const tree = (await ui.drawn()) as any
   const buttons = tree.children.flatMap((row: any) => row.children.filter((node: any) => node.type === 'Button'))
   const scopes = buttons.map((button: any) => button.hover.scope)
-  // Two header controls and three scopes, two eyes, two PRs, two review actions, and the empty My PRs row's eye and three scopes.
-  expect(buttons).toHaveLength(15)
+  // Two header controls and three scopes, two eyes, two PRs, two review actions, and the empty My PRs row's eye, whose scopes stay closed.
+  expect(buttons).toHaveLength(12)
   expect(new Set(scopes).size).toBe(buttons.length)
   for (const button of buttons) {
     expect(button.hover.inverse).toBe(false)
@@ -1109,6 +1109,22 @@ test('My PRs draws every row, so the band scrolls instead of cutting the list', 
   await ui.unmount()
 })
 
+/** A session with two pull requests waiting on my review and one of my own. */
+async function bothSession($: Parameters<Body>[0], on: On) {
+  const mineOut = JSON.stringify({ data: { search: { issueCount: 1, nodes: [minePr(1)] } } })
+  on('command.register', () => ({ value: { command: 'pr-queue' } }))
+  on('clock.every', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  sharedCache(on)
+  on('process.run', (_, e) => outputFor(e.argv, QUEUE, mineOut))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await queueSwitch($, 'on')
+  await settle()
+  const ui = await $.ui.mount({ ...QUEUE_VIEW, surface: 'terminal' })
+  return { ui }
+}
+
 /** A session whose workspace is example/infra_config, recording each AID run and My PRs search. */
 async function scopeSession(
   $: Parameters<Body>[0],
@@ -1155,7 +1171,7 @@ async function scopeSession(
   return { ui, store, aid, searches, files, answer, openIn }
 }
 
-test('the scope buttons show beside each list while the eyes do, and a picked scope is kept and used', async ($, on) => {
+test('the scope buttons show beside a list while its eyes do, and a picked scope is kept and used', async ($, on) => {
   const { ui, store, aid, searches } = await scopeSession($, on)
   expect(searches.at(-1)).toBe('q=is:pr is:open draft:false archived:false author:@me user:example sort:updated-desc')
   expect(await ui.find({ type: 'Button', key: 'scope-repo' })).toBeFalsy()
@@ -1163,6 +1179,11 @@ test('the scope buttons show beside each list while the eyes do, and a picked sc
   await ui.press({ key: 'edit' })
   let lines = await linesOf(ui)
   expect(lines[0]).toStartWith(' [Repo] [Org] [All] Reviews waiting: 2')
+  // The other list's controls stay closed until its own button opens them.
+  expect(lines.at(-1)).not.toContain('[Org]')
+  await ui.press({ key: 'mine-edit' })
+  lines = await linesOf(ui)
+  expect(lines[0]).toContain('[Repo] [Org] [All] Reviews waiting: 2')
   expect(lines.at(-1)).toBe(' [Repo] [Org] [All] My PRs: 0')
   expect((await ui.find({ type: 'Text', text: '[Org]' }))?.props).toMatchObject({ color: 'suggestion', bold: true })
   expect((await ui.find({ type: 'Text', text: '[Repo]' }))?.props?.color).toBe('inactive')
@@ -1332,6 +1353,40 @@ test('a pull request v0.9.0 hid is forgotten once both lists of its query no lon
   await queueSwitch($, 'mine on')
   await settle()
   expect(store.get('hiddenRefs')).toEqual([elsewhere])
+  await ui.unmount()
+})
+
+test("one list's controls open, hide and close without touching the other list", async ($, on) => {
+  const { ui } = await bothSession($, on)
+  const has = async (key: string) => Boolean(await ui.find({ type: 'Button', key }))
+  const state = async () => {
+    const lines = await linesOf(ui)
+    return {
+      reviews: { rows: lines.some(line => line.includes('example/storefront-api#31')), eyes: await has('visibility-example/storefront-api#31'), scopes: await has('scope-org') },
+      mine: { rows: lines.some(line => line.includes('acme/app#1')), eyes: await has('visibility-acme/app#1'), scopes: await has('mine-scope-org') },
+    }
+  }
+  const closed = { rows: false, eyes: false, scopes: false }
+  const open = { rows: true, eyes: true, scopes: true }
+  expect(await state()).toEqual({ reviews: closed, mine: closed })
+
+  await ui.press({ key: 'mine-edit' })
+  expect(await state()).toEqual({ reviews: closed, mine: open })
+  await ui.press({ key: 'edit' })
+  expect(await state()).toEqual({ reviews: open, mine: open })
+
+  // Closing one list's controls keeps its rows, and leaves the other's controls open.
+  await ui.press({ key: 'mine-edit' })
+  expect(await state()).toEqual({ reviews: open, mine: { rows: true, eyes: false, scopes: false } })
+  // Collapsing a list closes its own controls only.
+  await ui.press({ key: 'mine-edit' })
+  await ui.press({ key: 'toggle' })
+  expect(await state()).toEqual({ reviews: closed, mine: open })
+  // A list that is turned off comes back with its controls closed.
+  await queueSwitch($, 'mine off')
+  await queueSwitch($, 'mine on')
+  await settle()
+  expect(await state()).toEqual({ reviews: closed, mine: closed })
   await ui.unmount()
 })
 

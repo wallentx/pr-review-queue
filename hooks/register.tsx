@@ -49,7 +49,9 @@ const IN_COLORS = ['#e5c07b', '#c9bb93', '#a5b6b3', '#82b2d3', '#61afef', '#82b2
 /** Yellow to red while the model writes: tokens out. */
 const OUT_COLORS = ['#e5c07b', '#e4b17a', '#e3a079', '#e18e77', '#e06c75', '#e18e77', '#e3a079', '#e4b17a']
 const hiddenAtom = atom({ plugin: 'pr-review-queue', key: 'hidden' } as const, [], { shape: 'hidden-2' })
-const hiddenAtEditStart = atom({ plugin: 'pr-review-queue', key: 'hiddenAtEditStart' } as const, null, { shape: 'edit-1' })
+const NOT_EDITING: Record<keyof Lists, string[] | null> = { reviews: null, mine: null }
+/** Each list's hidden refs when its controls opened, null while they are closed. */
+const hiddenAtEditStart = atom({ plugin: 'pr-review-queue', key: 'hiddenAtEditStart' } as const, NOT_EDITING, { shape: 'edit-2' })
 const HIDDEN_KEY = 'hiddenRefs'
 const EYE = ''
 const EYE_CLOSED = ''
@@ -652,6 +654,11 @@ async function setScope($: EngineInterface, list: ListName, scope: Scope): Promi
   void tick($)
 }
 
+/** Opens one list's visibility and scope controls, given what is hidden now, or closes them with null. */
+async function setEditing($: EngineInterface, list: ListName, hidden: string[] | null): Promise<void> {
+  await update($, hiddenAtEditStart, all => ({ ...all, [list]: hidden }))
+}
+
 const isAnyOn = (ls: Lists): boolean => ls.reviews || ls.mine
 
 /**
@@ -665,10 +672,12 @@ async function setLists($: EngineInterface, ls: Lists): Promise<void> {
   if (!ls.reviews) {
     await update($, queue, () => null)
     await update($, isExpanded, () => false)
+    await setEditing($, 'reviews', null)
   }
   if (!ls.mine) {
     await update($, mine, () => null)
     await update($, isMineExpanded, () => false)
+    await setEditing($, 'mine', null)
   }
   if (isAnyOn(ls)) startPolling($)
   else await stopPolling($)
@@ -980,7 +989,6 @@ function startPolling($: EngineInterface): void {
 async function stopPolling($: EngineInterface): Promise<void> {
   timer?.cancel()
   timer = undefined
-  await update($, hiddenAtEditStart, () => null)
   await syncPulse($)
 }
 
@@ -1270,7 +1278,7 @@ export const register: Register = (on, options) => {
       !hiddenRefs.has(ref) &&
       (await read($, listsAtom)).reviews &&
       q?.kind === 'ok' &&
-      layoutOf(q.items, hiddenRefs, await read($, hiddenAtEditStart)).rows.some(item => refOf(item) === ref)
+      layoutOf(q.items, hiddenRefs, (await read($, hiddenAtEditStart)).reviews).rows.some(item => refOf(item) === ref)
     // A collapsed list draws no rows, so offering buttons opens it.
     if (isShown) await update($, isExpanded, () => true)
     return {
@@ -1297,7 +1305,6 @@ export const register: Register = (on, options) => {
     const status = await read($, statuses)
     const hiddenRefs = new Set((await read($, hiddenAtom)).map(entry => entry.ref))
     const hiddenOnOpen = await read($, hiddenAtEditStart)
-    const editing = hiddenOnOpen !== null
     const tick = await read($, frame)
     const doing = await read($, activity)
     const expanded = await read($, isExpanded)
@@ -1334,11 +1341,12 @@ export const register: Register = (on, options) => {
       })
 
     /**
-     * A list's first line: the control that shows every list's eyes, the scope
-     * buttons while the eyes show, then the list's count or state. The review
+     * A list's first line: the control that shows this list's eyes, the scope
+     * buttons while its eyes show, then the list's count or state. The review
      * list's parts keep their unprefixed keys.
      */
     const headerOf = (prefix: string, list: ListName, body: RenderChildren, open?: (isOpen: boolean) => Promise<void>) => {
+      const editing = hiddenOnOpen[list] !== null
       const editHover = hover(`${prefix}edit`)
       return (
         <Box key={`${prefix}header`} flexDirection="row">
@@ -1348,7 +1356,7 @@ export const register: Register = (on, options) => {
             plain
             hover={editHover}
             onPress={async () => {
-              await update($, hiddenAtEditStart, () => editing ? null : [...hiddenRefs])
+              await setEditing($, list, editing ? null : [...hiddenRefs])
               if (!editing && open) await open(true)
             }}
           >
@@ -1362,7 +1370,7 @@ export const register: Register = (on, options) => {
     }
 
     /** The count, which is the toggle, so a click anywhere on it shows or hides the list. */
-    const toggleOf = (prefix: string, text: string, isOpen: boolean, open: (isOpen: boolean) => Promise<void>) => {
+    const toggleOf = (prefix: string, list: ListName, text: string, isOpen: boolean, open: (isOpen: boolean) => Promise<void>) => {
       const listHover = hover(`${prefix}list`)
       return (
         <Button
@@ -1372,7 +1380,7 @@ export const register: Register = (on, options) => {
           hover={listHover}
           onPress={async () => {
             // Collapsing a list also leaves editing, since its controls are on the rows.
-            if (isOpen) await update($, hiddenAtEditStart, () => null)
+            if (isOpen) await setEditing($, list, null)
             await open(!isOpen)
           }}
         >
@@ -1394,7 +1402,7 @@ export const register: Register = (on, options) => {
       if (q.items.length === 0) {
         return [headerOf('', 'reviews', <Text key="reviews-empty" color="warning">{`Reviews waiting: 0${partial}`}</Text>)]
       }
-      const { visible, rows, notShown } = layoutOf(q.items, hiddenRefs, hiddenOnOpen)
+      const { visible, rows, notShown } = layoutOf(q.items, hiddenRefs, hiddenOnOpen.reviews)
       // A posted review stays on its line with a check mark but no longer counts as waiting.
       const posted = visible.filter(item => status[refOf(item)] === 'posted').length
       const hiddenCount = q.items.length - visible.length
@@ -1402,9 +1410,10 @@ export const register: Register = (on, options) => {
       const openReviews = async (isOpen: boolean) => {
         await update($, isExpanded, () => isOpen)
       }
-      const header = headerOf('', 'reviews', toggleOf('', `Reviews waiting: ${total}${partial}`, expanded, openReviews), openReviews)
+      const header = headerOf('', 'reviews', toggleOf('', 'reviews', `Reviews waiting: ${total}${partial}`, expanded, openReviews), openReviews)
       if (!expanded) return [header]
 
+      const editing = hiddenOnOpen.reviews !== null
       /** The title cut to the room a row leaves after its marker, its ref, and `used` more columns. */
       const titleOf = (item: QueueItem, used: number) => {
         // Marker and spaces take 3 columns, the edit control 2 more; one more keeps the row off the last column.
@@ -1527,12 +1536,13 @@ export const register: Register = (on, options) => {
       // Every row is drawn, and the band scrolls when they outgrow it. While the
       // eyes show, hidden rows keep their places so they can be brought back.
       const visible = m.items.filter(item => !hiddenRefs.has(refOf(item)))
+      const editing = hiddenOnOpen.mine !== null
       const rows = editing ? m.items : visible
       const total = Math.max(0, m.total - (m.items.length - visible.length))
       const openMine = async (isOpen: boolean) => {
         await update($, isMineExpanded, () => isOpen)
       }
-      const header = headerOf('mine-', 'mine', toggleOf('mine-', `My PRs: ${total}${partial}`, mineExpanded, openMine), openMine)
+      const header = headerOf('mine-', 'mine', toggleOf('mine-', 'mine', `My PRs: ${total}${partial}`, mineExpanded, openMine), openMine)
       if (!mineExpanded) return [header]
       return [
         header,
