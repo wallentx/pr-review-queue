@@ -1,6 +1,6 @@
 # pr-review-queue
 
-pr-review-queue is a Claude Code mod that lists the GitHub pull requests waiting on your review in a row above the prompt. Picking a pull request from the list starts a review of it, and each row shows whether its review is queued, running, finished, or posted.
+pr-review-queue is a Claude Code mod that lists the GitHub pull requests waiting on your review, and the open ones you created, above the prompt. Picking a pull request from the list starts a review of it, and each row shows whether its review is queued, running, finished, or posted.
 
 ## Requirements
 
@@ -30,7 +30,23 @@ In the desktop app, click + next to the prompt box, then Plugins, then Add marke
 
 The queue starts off in every session. Run `/pr-queue on` to turn it on and `/pr-queue off` to turn it off, and `/pr-queue` with no argument toggles it. The switch applies to the session you run it in, so other open sessions and new ones keep their own setting. While the queue is off, the session runs no checks.
 
-Sessions that have the queue on and run the same query share one result. The query is the `aidPath`, `owner` and `workspace` options, plus the session's working directory when `workspace` is empty, because `AID.review-queue` infers the owner from it. The query also covers `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST` and `GH_CONFIG_DIR`, which choose the GitHub account and host, so sessions signed in differently keep separate results. Those values reach the cache only as part of a hash in the file name. The shared result is a file under `${XDG_CACHE_HOME:-~/.cache}/pr-review-queue/`. Each session reads that file every 30 seconds. When the result there is older than the `refreshMinutes` option (2 minutes by default), one session claims the next check, runs `AID.review-queue`, and writes the new result, and the other sessions pick it up on their next read. A session that turns the queue on while a recent result exists shows that result at once. A claim lapses after 150 seconds, so a session that exits mid-check does not stall the others. A shared file that still fails to parse after a minute was left truncated, and the next session to check writes over it. When the cache directory cannot be written, or neither `XDG_CACHE_HOME` nor `HOME` is set, the session shows a toast and runs its own check at that interval.
+The queue has two lists, and each has its own switch. `Reviews waiting` holds the pull requests waiting on your review, and `My PRs` holds the open pull requests you created, without drafts.
+
+| Command | Effect |
+| --- | --- |
+| `/pr-queue reviews on` or `off` | Switches `Reviews waiting` and leaves `My PRs` as it is. |
+| `/pr-queue mine on` or `off` | Switches `My PRs` and leaves `Reviews waiting` as it is. |
+| `/pr-queue reviews` or `mine` | Toggles that list. |
+| `/pr-queue on` or `off` | Switches both lists. |
+| `/pr-queue` | Turns both lists off when either is on, and both on otherwise. |
+
+A list that is off is neither checked nor drawn. Its review markers come back when you turn it on again.
+
+Each list is updated by one shared updater per query, however many sessions show it. A session works out the exact search it would send to GitHub, from its scope and the owners `AID.review-queue --dry-run` reports, and attaches to the shared result of that search. Its directory does not matter, so sessions in different repositories of one owner share an updater, and so do sessions that have different lists on. Sessions whose searches differ, such as for different owners, each have their own. A Repo review scope searches its whole owner and shows its part of the result, so it shares the owner's updater. When `AID.review-queue` does not report its search, only sessions in the same directory share.
+
+The sharing also covers `aidPath` for the review list, and `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST` and `GH_CONFIG_DIR`, which choose the GitHub account and host, so sessions signed in differently keep separate results. Those values reach the cache only as part of a hash in the file name. The shared results are files under `${XDG_CACHE_HOME:-~/.cache}/pr-review-queue/`, named `reviews-*.json` and `mine-*.json`.
+
+The updater runs inside one of the open sessions, and no process stays behind when they all close. Each session reads the files every 30 seconds. When a result is older than the `refreshMinutes` option (2 minutes by default), one session claims the next check, runs it, and writes the new result, and the others pick it up on their next read. Any session can claim the check after that, so closing one does not stop the updates. A session that turns a list on while a recent result exists shows that result at once. A claim lapses after 150 seconds, so a session that exits mid-check does not stall the others for longer. A shared file that still fails to parse after a minute was left truncated, and the next session to check writes over it. When the cache directory cannot be written, or neither `XDG_CACHE_HOME` nor `HOME` is set, the session shows a toast and runs its own checks at that interval.
 
 When pull requests are waiting, a row reads ` Reviews waiting: N` followed by a triangle. The triangle points right while the list is hidden and down while it is shown. Click anywhere on the text or the triangle, or press ctrl+x then Tab to focus it and press Enter, to show or hide the list. Each line shows one pull request as `owner/repo#N` in fixed colors, followed by its title cut to fit the width. Pick a waiting pull request marked with a gray `○` to start its review.
 

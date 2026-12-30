@@ -16,6 +16,7 @@ const QUEUE_VIEW = {
 } as const
 
 const QUEUE = JSON.stringify({
+  scope: { owners: [], query: 'review-requested:@me' },
   summary: { total: 2, new: 1, re_review: 1 },
   sources: { search: { status: 'ok' } },
   complete: true,
@@ -34,9 +35,9 @@ function outputFor(argv: readonly string[], stdout: string, mineOut = NO_MINE) {
   return { value: { exitCode: 0, stdout: out, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
 }
 
-/** Records the AID.review-queue runs a test counts, leaving out the My PRs search. */
+/** Records the AID.review-queue runs a test counts, leaving out the My PRs search and dry runs, which contact no one. */
 function recordAid(ran: string[][], argv: readonly string[]): void {
-  if (argv[0] !== 'gh') ran.push([...argv])
+  if (argv[0] !== 'gh' && !argv.includes('--dry-run')) ran.push([...argv])
 }
 
 type Body = Extract<Parameters<typeof test>[1], (...args: any[]) => unknown>
@@ -78,9 +79,9 @@ function sharedCache(
   return files
 }
 
-/** The one cache file a test wrote, parsed. */
-function onlyFile(files: Map<string, string>): any {
-  const paths = [...files.keys()].filter(path => path.startsWith(`${CACHE}/queue-`))
+/** The one shared file a test wrote for a list, parsed. */
+function onlyFile(files: Map<string, string>, list = 'reviews'): any {
+  const paths = [...files.keys()].filter(path => path.startsWith(`${CACHE}/${list}-`))
   expect(paths.length).toBe(1)
   return JSON.parse(files.get(paths[0]!)!)
 }
@@ -249,7 +250,7 @@ test('a disabled queue draws nothing of its own', async ($, on) => {
   await ui.unmount()
 })
 
-const EMPTY = JSON.stringify({ summary: { total: 0 }, sources: { search: { status: 'ok' } }, complete: true, items: [] })
+const EMPTY = JSON.stringify({ scope: { owners: [], query: 'review-requested:@me' }, summary: { total: 0 }, sources: { search: { status: 'ok' } }, complete: true, items: [] })
 
 for (const [name, options, argv] of [
   ['the defaults find AID.review-queue on PATH and let it infer the owner', {}, ['AID.review-queue', '--json']],
@@ -463,7 +464,7 @@ test('sessions signed in to GitHub differently keep separate results', async ($,
   await queueSwitch($, 'on')
   await settle()
   expect(ran.length).toBe(2)
-  expect(files.size).toBe(2)
+  expect([...files.keys()].filter(path => path.startsWith(`${CACHE}/reviews-`))).toHaveLength(2)
   for (const text of files.values()) expect(text.includes('account')).toBe(false)
 })
 
@@ -1074,18 +1075,18 @@ test('a long check renews its claim, and leaves the shared file to a session tha
   const files = new Map<string, string>()
   const clock = { now: 1_000_000 }
   const onAsk = () => {
-    const shared = onlyFile(files)
+    const shared = onlyFile(files, 'mine')
     claims.push({ claimedAt: shared.claimedAt, now: clock.now })
     clock.now += 100_000
     // Another session takes the claim over while the second review is read.
-    if (claims.length === 2) files.set([...files.keys()][0]!, JSON.stringify({ claimedBy: 'other-session', claimedAt: clock.now }))
+    if (claims.length === 2) files.set([...files.keys()].find(path => path.includes('/mine-'))!, JSON.stringify({ claimedBy: 'other-session', claimedAt: clock.now }))
   }
   const session = await mineSession($, on, prs, { r1: 'Please fix A.', r2: 'Please fix B.' }, { onAsk, files, clock })
   expect(claims).toHaveLength(2)
   // Each model call starts with the claim renewed to that moment.
   for (const claim of claims) expect(claim.claimedAt).toBe(claim.now)
-  expect(onlyFile(files).claimedBy).toBe('other-session')
-  expect(onlyFile(files).mine).toBeUndefined()
+  expect(onlyFile(files, 'mine').claimedBy).toBe('other-session')
+  expect(onlyFile(files, 'mine').result).toBeUndefined()
   await session.ui.unmount()
 })
 
@@ -1113,30 +1114,45 @@ async function scopeSession(
   $: Parameters<Body>[0],
   on: On,
   store = new Map<string, unknown>(),
-  { hasOrigin = true }: { hasOrigin?: boolean } = {},
+  { hasOrigin = true, args = 'on' }: { hasOrigin?: boolean; args?: string } = {},
 ) {
+  const files = new Map<string, string>()
   const aid: string[][] = []
   const searches: string[] = []
-  const queue = JSON.stringify({ ...JSON.parse(QUEUE), scope: { owners: ['example'] } })
+  const workspace = { owner: 'example' }
+  // AID names the owner it was given, none for a workspace with no remote, or the workspace's own.
+  const queueFor = (argv: readonly string[]) => {
+    const owner = argv.includes('--owner') ? argv[argv.indexOf('--owner') + 1]! : argv.includes('/') ? undefined : workspace.owner
+    const query = `is:pr is:open review-requested:@me${owner ? ` user:${owner}` : ''} sort:updated-desc`
+    return JSON.stringify({ ...JSON.parse(QUEUE), scope: { owners: owner ? [owner] : [], query } })
+  }
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
-  sharedCache(on, new Map(), { now: 1_000_000 }, true, {}, store)
+  sharedCache(on, files, { now: 1_000_000 }, true, {}, store)
   on('process.run', (_, e) => {
     if (e.argv[0] === 'git') {
       if (!hasOrigin) return { value: { exitCode: 2, stdout: '', stderr: 'no such remote', isStdoutTruncated: false, isStderrTruncated: false } }
       return outputFor(e.argv, 'git@github.com:example/infra_config.git\n')
     }
     if (e.argv[0] === 'gh') searches.push(e.argv.find(arg => arg.startsWith('q='))!)
-    else aid.push([...e.argv])
-    return outputFor(e.argv, queue)
+    else recordAid(aid, e.argv)
+    return outputFor(e.argv, queueFor(e.argv))
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/home/me/src/infra_config', surface: 'terminal', isInteractive: true })
-  await queueSwitch($, 'on')
+  const answer = (await queueSwitch($, args)) as { text: string }
   await settle()
   const ui = await $.ui.mount({ ...QUEUE_VIEW, surface: 'terminal' })
-  return { ui, store, aid, searches }
+  /** Starts the mod again as a session in another directory whose repository has this owner. */
+  const openIn = async (cwd: string, owner: string, args: string) => {
+    workspace.owner = owner
+    await queueSwitch($, 'off')
+    await $.session.start({ cwd, surface: 'terminal', isInteractive: true })
+    await queueSwitch($, args)
+    await settle()
+  }
+  return { ui, store, aid, searches, files, answer, openIn }
 }
 
 test('the scope buttons show beside each list while the eyes do, and a picked scope is kept and used', async ($, on) => {
@@ -1151,10 +1167,10 @@ test('the scope buttons show beside each list while the eyes do, and a picked sc
   expect((await ui.find({ type: 'Text', text: '[Org]' }))?.props).toMatchObject({ color: 'suggestion', bold: true })
   expect((await ui.find({ type: 'Text', text: '[Repo]' }))?.props?.color).toBe('inactive')
 
-  // The repo scope asks for the repository's owner and keeps only that repository.
+  // The repo scope runs the search its owner's org scope already ran, so it shows that result's part of this repository.
   await ui.press({ key: 'scope-repo' })
   await settle()
-  expect(aid.filter(argv => !argv.includes('--dry-run')).at(-1)).toEqual(['AID.review-queue', '--json', '--owner', 'example'])
+  expect(aid).toEqual([['AID.review-queue', '--json']])
   expect(searches.at(-1)).toBe('q=is:pr is:open draft:false archived:false author:@me user:example sort:updated-desc')
   expect(store.get('scopes')).toEqual({ reviews: 'repo', mine: 'org' })
   lines = await linesOf(ui)
@@ -1170,7 +1186,7 @@ test('the scope buttons show beside each list while the eyes do, and a picked sc
   await ui.press({ key: 'scope-all' })
   await ui.press({ key: 'mine-scope-all' })
   await settle()
-  expect(aid.filter(argv => !argv.includes('--dry-run')).at(-1)).toEqual(['AID.review-queue', '--json', '--workspace', '/'])
+  expect(aid.at(-1)).toEqual(['AID.review-queue', '--json', '--workspace', '/'])
   expect(searches.at(-1)).toBe('q=is:pr is:open draft:false archived:false author:@me sort:updated-desc')
   expect(store.get('scopes')).toEqual({ reviews: 'all', mine: 'all' })
   await ui.unmount()
@@ -1192,3 +1208,117 @@ test('a Repo review scope with no GitHub remote leaves the Org My PRs search wor
   await ui.unmount()
 })
 
+test('the reviews list turns on alone, and My PRs is neither searched nor drawn', async ($, on) => {
+  const { ui, aid, searches, answer } = await scopeSession($, on, undefined, { args: 'reviews on' })
+  expect(answer.text).toBe('Reviews waiting is on and My PRs is off. The queue checks every 2 minutes.')
+  expect(aid).toEqual([['AID.review-queue', '--json']])
+  expect(searches).toEqual([])
+  const lines = await linesOf(ui)
+  expect(lines).toHaveLength(1)
+  expect(lines[0]).toContain('Reviews waiting: 2')
+  await ui.unmount()
+})
+
+test('My PRs turns on alone, and the review queue is neither fetched nor drawn', async ($, on) => {
+  const { ui, aid, searches, answer } = await scopeSession($, on, undefined, { args: 'mine on' })
+  expect(answer.text).toBe('My PRs is on and Reviews waiting is off. The queue checks every 2 minutes.')
+  expect(aid).toEqual([])
+  expect(searches).toEqual(['q=is:pr is:open draft:false archived:false author:@me user:example sort:updated-desc'])
+  const lines = await linesOf(ui)
+  expect(lines).toHaveLength(1)
+  expect(lines[0]).toContain('My PRs: 0')
+  await ui.unmount()
+})
+
+test('each list switches without the other, and on and off switch both', async ($, on) => {
+  const { ui } = await scopeSession($, on, undefined, { args: 'mine' })
+  const shows = async (args: string) => {
+    const { text } = (await queueSwitch($, args)) as { text: string }
+    await settle()
+    const has = async (label: RegExp) => Boolean(await ui.find({ type: 'Text', text: label }))
+    return { text, reviews: await has(/Reviews waiting: 2/), mine: await has(/My PRs: 0/) }
+  }
+  expect(await shows('reviews')).toMatchObject({ reviews: true, mine: true })
+  expect(await shows('mine off')).toMatchObject({ reviews: true, mine: false })
+  expect(await shows('reviews off')).toEqual({ text: 'The PR review queue is off.', reviews: false, mine: false })
+  expect(await shows('on')).toMatchObject({ reviews: true, mine: true })
+  expect(await shows('reviews')).toMatchObject({ reviews: false, mine: true })
+  // With no list named, a queue with either list on goes off.
+  expect(await shows('')).toEqual({ text: 'The PR review queue is off.', reviews: false, mine: false })
+  await ui.unmount()
+})
+
+test('an argument the command does not know changes nothing', async ($, on) => {
+  const { ui } = await scopeSession($, on, undefined, { args: 'reviews on' })
+  for (const args of ['review off', 'mine maybe', 'off now']) {
+    expect(((await queueSwitch($, args)) as { text: string }).text).toStartWith('Usage: /pr-queue')
+  }
+  await settle()
+  expect(await linesOf(ui)).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('sessions running the same query share one updater, whatever their directory or other list', async ($, on) => {
+  const { ui, aid, searches, files, openIn } = await scopeSession($, on, undefined, { args: 'reviews on' })
+  expect(aid).toHaveLength(1)
+  // Another repository of the same owner, with both lists on, fetches only the list no session fetched yet.
+  await openIn('/home/me/src/storefront-api', 'example', 'on')
+  expect(aid).toHaveLength(1)
+  expect(searches).toHaveLength(1)
+  expect((await linesOf(ui))[0]).toContain('Reviews waiting: 2')
+  // A third attaches to both.
+  await openIn('/home/me/src/third', 'example', 'on')
+  expect(aid).toHaveLength(1)
+  expect(searches).toHaveLength(1)
+  expect(files.size).toBe(2)
+  // Another owner is another query.
+  await openIn('/home/me/src/other', 'acme', 'on')
+  expect(aid).toHaveLength(2)
+  expect(searches).toHaveLength(2)
+  expect(files.size).toBe(4)
+  await ui.unmount()
+})
+
+test('a session attaches to the same query while another session is still running it', async ($, on) => {
+  const { ui, aid, files, openIn } = await scopeSession($, on, undefined, { args: 'reviews on' })
+  const path = [...files.keys()][0]!
+  const done = files.get(path)!
+  files.set(path, JSON.stringify({ claimedBy: 'other-session', claimedAt: 1_000_000 }))
+  await openIn('/home/me/src/storefront-api', 'example', 'reviews on')
+  expect(aid).toHaveLength(1)
+  expect((await linesOf(ui)).join('')).not.toContain('Reviews waiting: 2')
+  // Its result arrives, and the waiting session shows it without a run of its own.
+  files.set(path, done)
+  await openIn('/home/me/src/storefront-api', 'example', 'reviews on')
+  expect(aid).toHaveLength(1)
+  expect((await linesOf(ui))[0]).toContain('Reviews waiting: 2')
+  await ui.unmount()
+})
+
+test('a Repo scope does not forget a pull request hidden in another repository of its owner', async ($, on) => {
+  const { ui, store } = await scopeSession($, on)
+  await ui.press({ key: 'edit' })
+  await ui.press({ key: 'visibility-example/storefront-api#31' })
+  await ui.press({ key: 'scope-repo' })
+  await settle()
+  expect((await linesOf(ui))[0]).toContain('Reviews waiting: 1')
+  expect((store.get('hiddenRefs') as { ref: string }[]).map(entry => entry.ref)).toEqual(['example/storefront-api#31'])
+  await ui.unmount()
+})
+
+test('a finished review keeps its marker while its list is off and the other is checked', async ($, on) => {
+  const { ui } = await reviewSession($, on)
+  await ui.press({ key: A })
+  await spawn($)
+  await turnEnd($, 'answer', { turnId: 't1', agentId: 'agent-1' })
+  expect(await dotOf(ui)).toEqual({ glyph: '●', color: 'success' })
+  await queueSwitch($, 'mine on')
+  await queueSwitch($, 'reviews off')
+  await settle()
+  expect(await ui.find({ type: 'Button', key: A })).toBeFalsy()
+  await queueSwitch($, 'reviews on')
+  await settle()
+  await ui.press({ key: 'toggle' })
+  expect(await dotOf(ui)).toEqual({ glyph: '●', color: 'success' })
+  await ui.unmount()
+})

@@ -56,13 +56,19 @@ export type Scope = 'repo' | 'org' | 'all'
 /** Each list's scope. */
 export type Scopes = { reviews: Scope; mine: Scope }
 
-/** A hidden pull request, and the query of the session that hid it (the hash its cache file is named with). */
+/** Which lists are on. */
+export type Lists = { reviews: boolean; mine: boolean }
+
+/** A hidden pull request, and the query of the list it was hidden in (the name of its shared file). */
 export type HiddenEntry = { ref: string; query: string }
 
 declare module 'claude-code' {
   interface PluginState {
     'pr-review-queue': {
-      isEnabled: boolean
+      /** Which lists this session checks and draws. */
+      lists: Shaped<Lists>
+      /** Each list's pull requests in its last good result, whose statuses are kept while it is off. */
+      seen: Shaped<Record<keyof Lists, string[]>>
       isExpanded: boolean
       queue: Shaped<Queue | null>
       /** My open pull requests, or null until the first check finishes. */

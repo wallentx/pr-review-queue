@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Activity, Choice, HiddenEntry, Mine, MineItem, Queue, QueueItem, ReviewStatus, Scope, Scopes } from '../types'
+import type { Activity, Choice, HiddenEntry, Lists, Mine, MineItem, Queue, QueueItem, ReviewStatus, Scope, Scopes } from '../types'
 
 /** How often a new result is fetched when the refreshMinutes option is unset, and its bounds. */
 const DEFAULT_REFRESH_MINUTES = 2
@@ -18,7 +18,10 @@ const UNREADABLE_MS = 2 * TICK_MS
 const MAX_ROWS = 9
 const COMMAND = 'pr-queue'
 
-const isEnabled = atom({ plugin: 'pr-review-queue', key: 'isEnabled' } as const, false)
+const NO_LISTS: Lists = { reviews: false, mine: false }
+const listsAtom = atom({ plugin: 'pr-review-queue', key: 'lists' } as const, NO_LISTS, { shape: 'lists-1' })
+/** Each list's pull requests in its last good result, kept while the list is off so their markers are too. */
+const seenAtom = atom({ plugin: 'pr-review-queue', key: 'seen' } as const, { reviews: [], mine: [] }, { shape: 'seen-1' })
 const isExpanded = atom({ plugin: 'pr-review-queue', key: 'isExpanded' } as const, false)
 // Change a tag when its value's fields change, so a stale stored value is dropped.
 const queue = atom({ plugin: 'pr-review-queue', key: 'queue' } as const, null, { shape: 'queue-2' })
@@ -289,53 +292,87 @@ function hashOf(text: string): string {
   return (h >>> 0).toString(16).padStart(8, '0')
 }
 
+type ListName = keyof Lists
+const LISTS: readonly ListName[] = ['reviews', 'mine']
+type ResultOf = { reviews: Queue; mine: Mine }
+
+/** Moves a held claim's time forward, so a long check keeps it. */
+type Renew = () => Promise<void>
+
+/** What one list asks GitHub for: what names it, and how to run it. */
+type Query<L extends ListName> = {
+  id: unknown[]
+  fetch: (renew: Renew) => Promise<ResultOf[L]>
+  /** Narrows a shared result to what this session's scope shows. */
+  show?: (result: ResultOf[L]) => ResultOf[L]
+}
+/** A list's query, or why it has none. */
+type Plan<L extends ListName> = Query<L> | { error: string }
+
+/** What AID reports it would search for a command line, or undefined when it does not say. */
+type Asked = { owners?: string[]; query?: string } | undefined
+type Ask = (argv: string[]) => Promise<Asked>
+
 /**
- * The file every session running the same query shares. AID.review-queue infers
- * the owner from the working directory when no workspace is set, so that
- * directory is part of the query. The variables gh reads to pick the GitHub
- * account and host are part of it too, so sessions signed in differently never
- * share a result. They reach the file name only through the hash.
+ * The name of the file that every session running the same query shares. It
+ * covers the exact search sent to GitHub, never the session's directory or the
+ * other list, so sessions in different repositories of one owner share an updater.
+ * The variables gh reads to pick the GitHub account and host are part of it, so
+ * sessions signed in differently never share a result. They reach the file name
+ * only through the hash.
  */
-async function queryKeyOf($: EngineInterface, cwd: string): Promise<string> {
+async function keyOf($: EngineInterface, list: ListName, id: unknown[]): Promise<string> {
   const identity = [
     await $.env.get('GH_TOKEN'),
     await $.env.get('GITHUB_TOKEN'),
     await $.env.get('GH_HOST'),
     await $.env.get('GH_CONFIG_DIR'),
   ]
-  return hashOf(JSON.stringify([queueArgv(config), config.workspace || cwd, identity, scopes]))
+  return `${list}-${hashOf(JSON.stringify([id, identity]))}`
 }
 
-/** The shared result's file for a query, or undefined when neither XDG_CACHE_HOME nor HOME is set. */
+/** The shared result's file, or undefined when neither XDG_CACHE_HOME nor HOME is set. */
 async function cachePathOf($: EngineInterface, key: string): Promise<string | undefined> {
   const base = (await $.env.get('XDG_CACHE_HOME')) || ((h => (h ? `${h}/.cache` : undefined))(await $.env.get('HOME')))
-  return base ? `${base}/pr-review-queue/queue-${key}.json` : undefined
+  return base ? `${base}/pr-review-queue/${key}.json` : undefined
 }
 
-/** What sessions with the same query share: the last result and who is fetching the next one. */
-type Shared = { fetchedAt?: number; result?: Queue; mine?: Mine; claimedBy?: string; claimedAt?: number }
+/** What sessions asking for the same data share: the last result and who is fetching the next one. */
+type Shared = { fetchedAt?: number; result?: Queue | Mine; claimedBy?: string; claimedAt?: number }
+
+/** This session's place in one list's shared result. */
+type Feed = {
+  /** The name of the list's shared file, empty until the first check. */
+  key: string
+  /** When the result on screen was fetched, 0 for none. */
+  lastSeen: number
+  /** Bumped when the list's scope or switch changes, so a check that started before is not shown. */
+  gen: number
+  unreadableSince?: number
+}
 
 let config: Config = configOf(undefined)
 /** Each list's scope, as the store keeps it; the scopes atom mirrors it for drawing. */
 let scopes: Scopes = DEFAULT_SCOPES
+/** Which lists are on; the lists atom mirrors it for drawing and keeps it across a hot reload. */
+let lists: Lists = NO_LISTS
 /** The session's working directory, which the repo scope reads its repository from. */
 let sessionCwd = ''
 /** The workspace's repository: undefined until read, null where there is none. */
 let workspaceRepo: string | null | undefined
-/** Bumped by a scope change, so a check that started before it is not shown. */
-let scopeGen = 0
 /** Set when a check is asked for while one runs, so another runs after it. */
 let tickAgain = false
 let timer: { cancel: () => void } | undefined
-let cachePath: string | undefined
-/** This session's query, by the hash its cache file is named with. */
-let queryKey = ''
-let lastSeen = 0
+const feeds: Record<ListName, Feed> = {
+  reviews: { key: '', lastSeen: 0, gen: 0 },
+  mine: { key: '', lastSeen: 0, gen: 0 },
+}
+/** Set once the shared files cannot be written, so this session checks on its own. */
+let isCacheBroken = false
 let isTicking = false
 let pulse: { cancel: () => void } | undefined
 let reconcileOnPulse = false
 let hoverColors: ReturnType<typeof hoverPalette> | undefined
-let unreadableSince: number | undefined
 const holder = Math.random().toString(36).slice(2)
 
 /** The shared file's content: `{}` when absent, undefined when it does not parse (mid-write, or left truncated). */
@@ -349,14 +386,6 @@ async function readShared($: EngineInterface, path: string): Promise<Shared | un
   }
 }
 
-/**
- * One check of the shared queue. A session uses a result younger than
- * the refresh interval that any session fetched. When the result is older, one session
- * claims the fetch and the rest keep showing the old result until the new
- * one lands. The claim is a write followed by a read-back, so two sessions
- * that claim at the same moment can both fetch once, which costs one extra
- * AID.review-queue run and nothing else.
- */
 /**
  * The hidden list as stored. An entry from before queries were recorded is a
  * bare ref, read with an empty query so any session's complete check may
@@ -388,15 +417,15 @@ async function saveHidden($: EngineInterface, entries: HiddenEntry[]): Promise<v
 }
 
 /**
- * Hides or restores one pull request in every session. Hiding records this
- * session's query beside the ref, so only a check of that query forgets it.
- * Restoring drops the ref for every query.
+ * Hides or restores one pull request in every session. Hiding records the
+ * list's shared file beside the ref, so only a check of that data forgets it.
+ * Restoring drops the ref for every one.
  */
-async function setHidden($: EngineInterface, ref: string, isHidden: boolean): Promise<void> {
+async function setHidden($: EngineInterface, list: ListName, ref: string, isHidden: boolean): Promise<void> {
   const before = entriesOf(await $.store.get(HIDDEN_KEY))
   if (!isHidden) return saveHidden($, before.filter(entry => entry.ref !== ref))
-  const rest = before.filter(entry => entry.ref !== ref || entry.query !== queryKey)
-  await saveHidden($, [...rest, { ref, query: queryKey }])
+  const query = feeds[list].key
+  await saveHidden($, [...before.filter(entry => entry.ref !== ref || entry.query !== query), { ref, query }])
 }
 
 async function tick($: EngineInterface): Promise<void> {
@@ -412,13 +441,14 @@ async function tick($: EngineInterface): Promise<void> {
   }
   isTicking = true
   try {
-    await check($)
-  } catch (err) {
-    // A cache directory this session cannot write leaves it checking on its own.
-    const detail = err instanceof Error ? err.message.slice(0, 80) : 'unknown error'
-    cachePath = undefined
-    void $.ui.toast(`The PR review queue cannot use its shared cache (${detail}), so this session checks on its own.`)
-    await poll($)
+    // Both lists can ask AID the same thing, which one dry run answers.
+    const asked = new Map<string, Promise<Asked>>()
+    const ask: Ask = argv => {
+      const line = argv.join('\0')
+      if (!asked.has(line)) asked.set(line, dryRun($, argv))
+      return asked.get(line)!
+    }
+    for (const list of LISTS) if (lists[list]) await check($, list, ask)
   } finally {
     isTicking = false
     if (tickAgain) {
@@ -428,27 +458,62 @@ async function tick($: EngineInterface): Promise<void> {
   }
 }
 
-async function check($: EngineInterface): Promise<void> {
-  if (!(await read($, isEnabled))) return
-  const gen = scopeGen
-  const sc = scopes
-  const path = cachePath
-  if (path === undefined) return poll($)
+/** Works out what a list asks for now, then shows the newest shared result of it, fetching one when it is due. */
+async function check<L extends ListName>($: EngineInterface, list: L, ask: Ask): Promise<void> {
+  const feed = feeds[list]
+  const gen = feed.gen
+  const plan = (await (list === 'reviews' ? planReviews($, scopes.reviews, ask) : planMine($, scopes.mine, ask))) as Plan<L>
+  const key = 'error' in plan ? '' : await keyOf($, list, plan.id)
+  const path = isCacheBroken || 'error' in plan ? undefined : await cachePathOf($, key)
+  if (gen !== feed.gen) return
+  if ('error' in plan) {
+    // The error replaces the result on screen, so that result is shown again once the query can be made.
+    feed.lastSeen = 0
+    return apply($, list, { kind: 'error', reason: plan.error })
+  }
+  if (key !== feed.key) {
+    // The query changed, such as after the origin remote did, so the result on screen is the old one's.
+    feed.key = key
+    feed.lastSeen = 0
+    feed.unreadableSince = undefined
+  }
+  if (path === undefined) return poll($, list, plan)
+  try {
+    await share($, list, path, plan)
+  } catch (err) {
+    // A cache directory this session cannot write leaves it checking on its own.
+    const detail = err instanceof Error ? err.message.slice(0, 80) : 'unknown error'
+    isCacheBroken = true
+    void $.ui.toast(`The PR review queue cannot use its shared cache (${detail}), so this session checks on its own.`)
+    await poll($, list, plan)
+  }
+}
+
+/**
+ * One look at a list's shared file. A session uses a result younger than the
+ * refresh interval that any session fetched. When the result is older, one
+ * session claims the fetch and the rest keep showing the old result until the
+ * new one lands. The claim is a write followed by a read-back, so two sessions
+ * that claim at the same moment can both fetch once, which costs one extra
+ * check and nothing else.
+ */
+async function share<L extends ListName>($: EngineInterface, list: L, path: string, query: Query<L>): Promise<void> {
+  const feed = feeds[list]
+  const gen = feed.gen
   const now = await $.clock.now()
   let shared = await readShared($, path)
   if (shared === undefined) {
     // Another session may be mid-write, so wait a while. A file that still does
     // not parse after that was left truncated, and this session writes over it.
-    unreadableSince ??= now
-    if (now - unreadableSince < UNREADABLE_MS) return
+    feed.unreadableSince ??= now
+    if (now - feed.unreadableSince < UNREADABLE_MS) return
     shared = {}
   }
-  unreadableSince = undefined
-  // A file an older version wrote has no My PRs result, so it counts as stale.
-  if (shared.result && shared.mine && now - (shared.fetchedAt ?? 0) < pollMs()) {
-    if (shared.fetchedAt !== lastSeen && gen === scopeGen) {
-      lastSeen = shared.fetchedAt ?? 0
-      await apply($, shared.result, shared.mine)
+  feed.unreadableSince = undefined
+  if (shared.result && now - (shared.fetchedAt ?? 0) < pollMs()) {
+    if (shared.fetchedAt !== feed.lastSeen && gen === feed.gen) {
+      feed.lastSeen = shared.fetchedAt ?? 0
+      await apply($, list, shared.result as ResultOf[L], query.show)
     }
     return
   }
@@ -456,17 +521,16 @@ async function check($: EngineInterface): Promise<void> {
   await $.fs.write(path, JSON.stringify({ ...shared, claimedBy: holder, claimedAt: now }))
   await $.clock.sleep(CLAIM_SETTLE_MS)
   if ((await readShared($, path))?.claimedBy !== holder) return
-  // The path names this check's scopes, so the fetch uses them even if the scopes change meanwhile.
-  const { result, mine } = await fetchAll($, sc, () => renewClaim($, path))
+  const result = await query.fetch(() => renewClaim($, path))
   const fetchedAt = await $.clock.now()
   // A session that took the claim over owns the next write, so this result is only shown here.
   if ((await readShared($, path))?.claimedBy === holder) {
-    await $.fs.write(path, JSON.stringify({ fetchedAt, result, mine } satisfies Shared))
+    await $.fs.write(path, JSON.stringify({ fetchedAt, result } satisfies Shared))
   }
-  // A scope changed during the fetch, so its result belongs to the old scope's file alone.
-  if (gen !== scopeGen) return
-  lastSeen = fetchedAt
-  await apply($, result, mine)
+  // The scope or switch changed during the fetch, so its result belongs to the old query's file alone.
+  if (gen !== feed.gen) return
+  feed.lastSeen = fetchedAt
+  await apply($, list, result, query.show)
 }
 
 /**
@@ -474,38 +538,61 @@ async function check($: EngineInterface): Promise<void> {
  * set or the cache cannot be written. It runs at most once per refresh interval,
  * though the timer fires every TICK_MS.
  */
-async function poll($: EngineInterface): Promise<void> {
+async function poll<L extends ListName>($: EngineInterface, list: L, query: Query<L>): Promise<void> {
+  const feed = feeds[list]
   const now = await $.clock.now()
-  if (lastSeen !== 0 && now - lastSeen < pollMs()) return
-  lastSeen = now
-  const gen = scopeGen
-  const { result, mine } = await fetchAll($, scopes)
-  if (gen === scopeGen) await apply($, result, mine)
+  if (feed.lastSeen !== 0 && now - feed.lastSeen < pollMs()) return
+  feed.lastSeen = now
+  const gen = feed.gen
+  const result = await query.fetch(async () => {})
+  if (gen === feed.gen) await apply($, list, result, query.show)
 }
 
-/** Moves a held claim's time forward, so a long check keeps it. */
-type Renew = () => Promise<void>
-
-/** Both lists: the review queue first, since its scope names the owners My PRs searches. */
-async function fetchAll($: EngineInterface, sc: Scopes, renew: Renew = async () => {}): Promise<{ result: Queue; mine: Mine }> {
-  const { result, owners } = await fetchQueue($, sc.reviews)
-  await renew()
-  let filters: string[]
-  if (sc.mine === 'all') {
-    filters = []
-  } else if (sc.mine === 'repo') {
-    const repo = await workspaceRepoOf($)
-    if (!repo) return { result, mine: { kind: 'error', reason: NO_REPO } }
-    filters = [`repo:${repo}`]
-  } else {
-    // Only the review list's org scope reports the org owners, so any other scope asks AID for them.
-    const org = sc.reviews === 'org' ? owners : await orgOwners($)
-    if (org === undefined) {
-      return { result, mine: { kind: 'error', reason: 'the review queue check did not report its owners' } }
-    }
-    filters = org.map(o => `user:${o}`)
+/** The review list's query, as AID reports it: every repository, or the owners it infers or is given. */
+async function planReviews($: EngineInterface, scope: Scope, ask: Ask): Promise<Plan<'reviews'>> {
+  const repo = scope === 'repo' ? await workspaceRepoOf($) : undefined
+  if (repo === null) return { error: NO_REPO }
+  const argv = queueArgv(config, scope, repo)
+  const query = (await ask(argv))?.query
+  // When AID does not report its query, only sessions in the same directory are known to run the same one.
+  const what = query ? termsOf(query) : ['directory', ...argv, config.workspace || sessionCwd]
+  return {
+    id: [config.aidPath, ...what],
+    fetch: () => fetchQueue($, argv),
+    // AID searches whole owners, so the repo scope shows only the workspace's repository of them.
+    show: repo ? result => onlyRepo(result, repo) : undefined,
   }
-  return { result, mine: await fetchMine($, filters, renew) }
+}
+
+/** The My PRs query, over the same choice of repositories. No filter searches every repository. */
+async function planMine($: EngineInterface, scope: Scope, ask: Ask): Promise<Plan<'mine'>> {
+  let filters: string[] = []
+  if (scope === 'repo') {
+    const repo = await workspaceRepoOf($)
+    if (!repo) return { error: NO_REPO }
+    filters = [`repo:${repo}`]
+  } else if (scope === 'org') {
+    const owners = (await ask(queueArgv(config, 'org')))?.owners
+    if (owners === undefined) return { error: 'the review queue check did not report its owners' }
+    filters = owners.map(o => `user:${o}`)
+  }
+  return { id: termsOf(mineSearch(filters)), fetch: renew => fetchMine($, filters, renew) }
+}
+
+/** A search's terms in one order and case, so the same search always makes the same key. */
+const termsOf = (search: string): string[] => search.toLowerCase().split(/\s+/).filter(Boolean).sort()
+
+/** A review queue with only one repository's pull requests. */
+function onlyRepo(result: Queue, repo: string): Queue {
+  if (result.kind !== 'ok') return result
+  const items = result.items.filter(item => item.repo.toLowerCase() === repo.toLowerCase())
+  return {
+    ...result,
+    total: items.length,
+    isNew: items.filter(item => item.kind === 'new').length,
+    reReview: items.filter(item => item.kind === 're_review').length,
+    items,
+  }
 }
 
 const NO_REPO = 'the workspace has no GitHub repository'
@@ -519,34 +606,62 @@ async function workspaceRepoOf($: EngineInterface): Promise<string | null> {
   return workspaceRepo
 }
 
-/** The owners AID infers for the org scope, from a dry run, which contacts no one. */
-async function orgOwners($: EngineInterface): Promise<string[] | undefined> {
-  const [aid, ...rest] = queueArgv(config, 'org')
+/** The search AID would run for a command line, from a dry run, which contacts no one. */
+async function dryRun($: EngineInterface, argv: string[]): Promise<Asked> {
+  const [aid, ...rest] = argv
   const run = await $.process.run([aid!, '--dry-run', ...rest], { timeoutMs: 30_000 }).catch(() => undefined)
   try {
-    const owners = JSON.parse(run?.stdout ?? '')?.scope?.owners
-    return Array.isArray(owners) ? owners.filter((o: unknown): o is string => typeof o === 'string' && OWNER_RE.test(o)) : undefined
+    const { owners, query } = JSON.parse(run?.stdout ?? '')?.scope ?? {}
+    return {
+      owners: Array.isArray(owners) ? owners.filter((o: unknown): o is string => typeof o === 'string' && OWNER_RE.test(o)) : undefined,
+      query: typeof query === 'string' && query.trim() ? query : undefined,
+    }
   } catch {
     return undefined
   }
+}
+
+/** Drops what a list was doing, so its next check starts over and one still running is not shown. */
+function restart(list: ListName): void {
+  feeds[list].gen++
+  feeds[list].lastSeen = 0
 }
 
 /**
  * Sets one list's scope in this session and in the store, then checks again at
  * once. The scope is part of the query, so the new result has its own shared file.
  */
-async function setScope($: EngineInterface, list: keyof Scopes, scope: Scope): Promise<void> {
+async function setScope($: EngineInterface, list: ListName, scope: Scope): Promise<void> {
   if (scopes[list] === scope) return
   scopes = { ...scopes, [list]: scope }
-  scopeGen++
+  restart(list)
   await update($, scopesAtom, () => scopes)
   await $.store.set(SCOPES_KEY, scopes).catch(() => undefined)
-  queryKey = await queryKeyOf($, sessionCwd)
-  cachePath = await cachePathOf($, queryKey)
-  lastSeen = 0
   if (list === 'reviews') await update($, queue, () => null)
   else await update($, mine, () => null)
   void tick($)
+}
+
+const isAnyOn = (ls: Lists): boolean => ls.reviews || ls.mine
+
+/**
+ * Turns each list on or off in this session. A list that goes off is neither
+ * checked nor drawn, and with both off the session runs no checks at all.
+ */
+async function setLists($: EngineInterface, ls: Lists): Promise<void> {
+  for (const list of LISTS) if (ls[list] !== lists[list]) restart(list)
+  lists = ls
+  await update($, listsAtom, () => ls)
+  if (!ls.reviews) {
+    await update($, queue, () => null)
+    await update($, isExpanded, () => false)
+  }
+  if (!ls.mine) {
+    await update($, mine, () => null)
+    await update($, isMineExpanded, () => false)
+  }
+  if (isAnyOn(ls)) startPolling($)
+  else await stopPolling($)
 }
 
 /** Renews this session's claim on the shared file, unless another session holds it now. */
@@ -556,18 +671,12 @@ async function renewClaim($: EngineInterface, path: string): Promise<void> {
   await $.fs.write(path, JSON.stringify({ ...shared, claimedAt: await $.clock.now() }))
 }
 
-async function fetchQueue($: EngineInterface, listScope: Scope): Promise<{ result: Queue; owners?: string[] }> {
+async function fetchQueue($: EngineInterface, argv: string[]): Promise<Queue> {
   let result: Queue
-  let owners: string[] | undefined
-  const repo = listScope === 'repo' ? await workspaceRepoOf($) : undefined
-  if (repo === null) return { result: { kind: 'error', reason: NO_REPO } }
   try {
     // Exit 3 still prints valid JSON, so the exit code is not checked here.
-    const { stdout } = await $.process.run(queueArgv(config, listScope, repo), { timeoutMs: 120_000 })
+    const { stdout } = await $.process.run(argv, { timeoutMs: 120_000 })
     const data = JSON.parse(stdout)
-    // My PRs searches the same owners. An empty list means AID searched every repository.
-    const scope = data?.scope?.owners
-    owners = Array.isArray(scope) ? scope.filter((o: unknown): o is string => typeof o === 'string' && OWNER_RE.test(o)) : []
     const status = data?.sources?.search?.status
     if (status !== 'ok') {
       result = { kind: 'error', reason: `search status is ${String(status)}` }
@@ -580,23 +689,12 @@ async function fetchQueue($: EngineInterface, listScope: Scope): Promise<{ resul
         isComplete: data.complete === true,
         items: parseItems(data.items),
       }
-      if (repo) {
-        // AID searches whole owners, so the repo scope keeps only the workspace's repository.
-        const items = result.items.filter(item => item.repo.toLowerCase() === repo.toLowerCase())
-        result = {
-          ...result,
-          total: items.length,
-          isNew: items.filter(item => item.kind === 'new').length,
-          reReview: items.filter(item => item.kind === 're_review').length,
-          items,
-        }
-      }
     }
   } catch (err) {
     const detail = err instanceof Error ? err.message.slice(0, 80) : 'the command failed'
     result = { kind: 'error', reason: `${config.aidPath} did not run (${detail})` }
   }
-  return { result, owners }
+  return result
 }
 
 const OWNER_RE = /^[A-Za-z0-9_.-]+$/
@@ -789,52 +887,80 @@ export function mergeStatusOf(item: MineItem): { label: string; tone: string } {
   return { label: 'checking', tone: 'inactive' }
 }
 
-/** Shows a result in this session. */
-async function apply($: EngineInterface, result: Queue, mineResult: Mine): Promise<void> {
-  // A check that finishes after the queue was turned off is discarded.
-  if (!(await read($, isEnabled))) return
-  const before = await read($, mine)
-  await update($, queue, () => result)
-  await update($, mine, () => mineResult)
-  if (mineResult.kind === 'ok') {
-    // A finished attempt at a pull request's findings is forgotten once its
-    // findings change, so new findings show a fresh button and none show none.
-    const keys = new Map(before?.kind === 'ok' ? before.items.map(item => [refOf(item), item.findingsKey] as const) : [])
-    const status = await read($, statuses)
-    for (const item of mineResult.items) {
-      const ref = refOf(item)
-      const state = status[ref]
-      if (state === undefined || state === 'starting' || state === 'running') continue
-      if (item.findings === 0 || (keys.has(ref) && keys.get(ref) !== item.findingsKey)) await setStatus($, ref, undefined)
-    }
-  }
+/**
+ * Shows one list's result in this session. A scope can show only part of a
+ * shared result, but what left the list is judged by all of it.
+ */
+async function apply<L extends ListName>(
+  $: EngineInterface,
+  list: L,
+  result: ResultOf[L],
+  show: (result: ResultOf[L]) => ResultOf[L] = r => r,
+): Promise<void> {
+  // A check that finishes after the list was turned off is discarded.
+  if (!lists[list]) return
+  if (list === 'reviews') await update($, queue, () => show(result) as Queue)
+  else await applyMine($, show(result) as Mine)
   if (result.kind === 'ok') {
-    // A PR neither list shows drops its status, so a later re-request starts gray again.
-    const listed = new Set([...result.items, ...(mineResult.kind === 'ok' ? mineResult.items : [])].map(refOf))
+    const listed = new Set(result.items.map(refOf))
+    await update($, seenAtom, all => ({ ...all, [list]: [...listed] }))
+    // A PR neither list shows drops its status, so a later re-request starts gray
+    // again. A list that is off or failing was not looked at, so its last good result stands.
+    const seen = await read($, seenAtom)
+    const kept = new Set([...seen.reviews, ...seen.mine])
     await update($, statuses, all =>
-      Object.fromEntries(Object.entries(all).filter(([ref]) => listed.has(ref))),
+      Object.fromEntries(Object.entries(all).filter(([ref]) => kept.has(ref))),
     )
     await update($, choicesAtom, all =>
-      Object.keys(all).every(ref => listed.has(ref))
+      Object.keys(all).every(ref => kept.has(ref))
         ? all
-        : Object.fromEntries(Object.entries(all).filter(([ref]) => listed.has(ref))),
+        : Object.fromEntries(Object.entries(all).filter(([ref]) => kept.has(ref))),
     )
-    // A hidden pull request that no longer waits on a review (reviewed, merged,
-    // closed) is forgotten. Only a complete list proves it is gone, and only
-    // for the query that ran: another session's query lists other pull requests.
-    if (result.isComplete && mineResult.kind === 'ok' && mineResult.isComplete) {
-      const stored = await $.store.get(HIDDEN_KEY).catch(() => undefined)
-      const before = stored === undefined ? await read($, hiddenAtom) : entriesOf(stored)
-      const kept = before.filter(entry => (entry.query !== queryKey && entry.query !== '') || listed.has(entry.ref))
-      if (kept.length !== before.length) await saveHidden($, kept)
-    }
+    if (result.isComplete) await forgetHidden($, list, listed)
   }
   await syncPulse($)
 }
 
+async function applyMine($: EngineInterface, result: Mine): Promise<void> {
+  const before = await read($, mine)
+  await update($, mine, () => result)
+  if (result.kind !== 'ok') return
+  // A finished attempt at a pull request's findings is forgotten once its
+  // findings change, so new findings show a fresh button and none show none.
+  const keys = new Map(before?.kind === 'ok' ? before.items.map(item => [refOf(item), item.findingsKey] as const) : [])
+  const status = await read($, statuses)
+  for (const item of result.items) {
+    const ref = refOf(item)
+    const state = status[ref]
+    if (state === undefined || state === 'starting' || state === 'running') continue
+    if (item.findings === 0 || (keys.has(ref) && keys.get(ref) !== item.findingsKey)) await setStatus($, ref, undefined)
+  }
+}
+
+/**
+ * Forgets hidden pull requests that left a list (reviewed, merged, closed).
+ * Only a complete result proves one is gone, and only for the data it covers:
+ * another session's query lists other pull requests.
+ */
+async function forgetHidden($: EngineInterface, list: ListName, listed: ReadonlySet<string>): Promise<void> {
+  const stored = await $.store.get(HIDDEN_KEY).catch(() => undefined)
+  const before = stored === undefined ? await read($, hiddenAtom) : entriesOf(stored)
+  const { key } = feeds[list]
+  const isComplete = (r: Queue | Mine | null) => r?.kind === 'ok' && r.isComplete
+  const isBoth = isComplete(await read($, queue)) && isComplete(await read($, mine))
+  const after = before.flatMap((entry): HiddenEntry[] => {
+    if (entry.query === key) return listed.has(entry.ref) ? [entry] : []
+    if (LISTS.some(name => entry.query.startsWith(`${name}-`))) return [entry]
+    // An entry from before each list had its own file joins the list that shows
+    // it. One with no query at all is dropped once neither list does.
+    if (listed.has(entry.ref)) return [{ ref: entry.ref, query: key }]
+    return entry.query === '' && isBoth ? [] : [entry]
+  })
+  if (JSON.stringify(after) !== JSON.stringify(before)) await saveHidden($, after)
+}
+
 function startPolling($: EngineInterface): void {
   timer?.cancel()
-  lastSeen = 0
   void tick($)
   timer = $.clock.every(TICK_MS, () => void tick($))
 }
@@ -842,10 +968,6 @@ function startPolling($: EngineInterface): void {
 async function stopPolling($: EngineInterface): Promise<void> {
   timer?.cancel()
   timer = undefined
-  await update($, queue, () => null)
-  await update($, mine, () => null)
-  await update($, isExpanded, () => false)
-  await update($, isMineExpanded, () => false)
   await update($, hiddenAtEditStart, () => null)
   await syncPulse($)
 }
@@ -935,7 +1057,7 @@ export const register: Register = (on, options) => {
     const started = await next(e)
     await $.command.register({
       name: COMMAND,
-      description: 'Turn the PR review queue on or off (on, off, or no argument to toggle); unhide shows hidden pull requests again',
+      description: 'Turn the PR review queue on or off (on, off, or no argument to toggle); put reviews or mine first to switch only the pull requests waiting on your review or only your own; unhide shows hidden pull requests again',
     })
     await $.tool.register({
       name: OFFER_TOOL,
@@ -972,11 +1094,12 @@ export const register: Register = (on, options) => {
     workspaceRepo = undefined
     scopes = scopesOf(await $.store.get(SCOPES_KEY).catch(() => undefined))
     await update($, scopesAtom, () => scopes)
-    queryKey = await queryKeyOf($, started.cwd)
-    cachePath = await cachePathOf($, queryKey)
+    lists = await read($, listsAtom)
+    isCacheBroken = false
+    LISTS.forEach(restart)
     // Each session starts off. A hot reload runs this again with the session's
     // state kept, so a queue that was on keeps checking.
-    if (await read($, isEnabled)) startPolling($)
+    if (isAnyOn(lists)) startPolling($)
     return started
   })
 
@@ -997,16 +1120,20 @@ export const register: Register = (on, options) => {
             : `${count} hidden pull request${count === 1 ? ' is' : 's are'} shown again.`,
       }
     }
-    const current = await read($, isEnabled)
-    const wanted = arg === 'on' ? true : arg === 'off' ? false : !current
-    await update($, isEnabled, () => wanted)
-    if (wanted) {
-      startPolling($)
-      const every = config.refreshMinutes === 1 ? 'minute' : `${config.refreshMinutes} minutes`
-      return { text: `The PR review queue is on. It checks your review queue every ${every}.` }
+    // `reviews` or `mine` first switches that list alone; otherwise both switch together.
+    const words = arg.split(/\s+/).filter(Boolean)
+    const list = words[0] === 'reviews' || words[0] === 'mine' ? words.shift() as ListName : undefined
+    const [to, ...extra] = words
+    if (extra.length > 0 || (to !== undefined && to !== 'on' && to !== 'off')) {
+      return { text: `Usage: /${COMMAND} [reviews|mine] [on|off], or /${COMMAND} unhide [owner/repo#N]. Nothing changed.` }
     }
-    await stopPolling($)
-    return { text: 'The PR review queue is off.' }
+    const wanted = to === undefined ? !(list ? lists[list] : isAnyOn(lists)) : to === 'on'
+    await setLists($, list ? { ...lists, [list]: wanted } : { reviews: wanted, mine: wanted })
+    if (!isAnyOn(lists)) return { text: 'The PR review queue is off.' }
+    const every = config.refreshMinutes === 1 ? 'minute' : `${config.refreshMinutes} minutes`
+    if (lists.reviews && lists.mine) return { text: `The PR review queue is on. It checks your review queue every ${every}.` }
+    const [shown, notShown] = lists.reviews ? ['Reviews waiting', 'My PRs'] : ['My PRs', 'Reviews waiting']
+    return { text: `${shown} is on and ${notShown} is off. The queue checks every ${every}.` }
   })
 
   // A review started from the queue or typed by hand marks its PRs yellow.
@@ -1129,7 +1256,7 @@ export const register: Register = (on, options) => {
     const hiddenRefs = new Set((await read($, hiddenAtom)).map(entry => entry.ref))
     const isShown =
       !hiddenRefs.has(ref) &&
-      (await read($, isEnabled)) &&
+      (await read($, listsAtom)).reviews &&
       q?.kind === 'ok' &&
       layoutOf(q.items, hiddenRefs, await read($, hiddenAtEditStart)).rows.some(item => refOf(item) === ref)
     // A collapsed list draws no rows, so offering buttons opens it.
@@ -1142,7 +1269,8 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    if (e.props.hasSurvey || !(await read($, isEnabled))) {
+    const shown = await read($, listsAtom)
+    if (e.props.hasSurvey || !isAnyOn(shown)) {
       return next(e)
     }
     const { Box, Button, Text } = $.ui.resolve(e)
@@ -1151,7 +1279,7 @@ export const register: Register = (on, options) => {
     const q = await read($, queue)
     const m = await read($, mine)
     if (q === null && m === null) {
-      return <Text dimColor>Checking for reviews…</Text>
+      return <Text dimColor>{shown.reviews ? 'Checking for reviews…' : 'Checking your pull requests…'}</Text>
     }
 
     const status = await read($, statuses)
@@ -1178,7 +1306,7 @@ export const register: Register = (on, options) => {
     const shownScopes = await read($, scopesAtom)
 
     /** The scope buttons a list's header shows while the eyes do, with the list's scope marked. */
-    const scopeButtons = (prefix: string, list: keyof Scopes) =>
+    const scopeButtons = (prefix: string, list: ListName) =>
       SCOPE_LABELS.flatMap(([scope, label]) => {
         const key = `${prefix}scope-${scope}`
         const isOn = shownScopes[list] === scope
@@ -1198,7 +1326,7 @@ export const register: Register = (on, options) => {
      * buttons while the eyes show, then the list's count or state. The review
      * list's parts keep their unprefixed keys.
      */
-    const headerOf = (prefix: string, list: keyof Scopes, body: RenderChildren, open?: (isOpen: boolean) => Promise<void>) => {
+    const headerOf = (prefix: string, list: ListName, body: RenderChildren, open?: (isOpen: boolean) => Promise<void>) => {
       const editHover = hover(`${prefix}edit`)
       return (
         <Box key={`${prefix}header`} flexDirection="row">
@@ -1317,7 +1445,7 @@ export const register: Register = (on, options) => {
                   label={`${isHidden ? 'Show' : 'Hide'} ${ref}`}
                   plain
                   hover={eyeHover}
-                  onPress={() => setHidden($, ref, !isHidden)}
+                  onPress={() => setHidden($, 'reviews', ref, !isHidden)}
                 >
                   <Text hover={eyeHover}>{isHidden ? EYE_CLOSED : EYE}</Text>
                 </Button>
@@ -1420,7 +1548,7 @@ export const register: Register = (on, options) => {
                   label={`${isHidden ? 'Show' : 'Hide'} ${ref}`}
                   plain
                   hover={eyeHover}
-                  onPress={() => setHidden($, ref, !isHidden)}
+                  onPress={() => setHidden($, 'mine', ref, !isHidden)}
                 >
                   <Text hover={eyeHover}>{isHidden ? EYE_CLOSED : EYE}</Text>
                 </Button>
@@ -1471,6 +1599,6 @@ export const register: Register = (on, options) => {
       ]
     }
 
-    return <Box flexDirection="column">{[...reviewSection(), ...mineSection()]}</Box>
+    return <Box flexDirection="column">{[...(shown.reviews ? reviewSection() : []), ...(shown.mine ? mineSection() : [])]}</Box>
   })
 }
