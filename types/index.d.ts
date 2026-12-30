@@ -69,6 +69,8 @@ declare module 'claude-code' {
       lists: Shaped<Lists>
       /** Each list's pull requests in its last good result, whose statuses are kept while it is off. */
       seen: Shaped<Record<keyof Lists, string[]>>
+      /** Each of my pull requests' findingsKey in the last good My PRs result, by PR. */
+      findingKeys: Shaped<Record<string, string>>
       isExpanded: boolean
       queue: Shaped<Queue | null>
       /** My open pull requests, or null until the first check finishes. */

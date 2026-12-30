@@ -1295,6 +1295,46 @@ test('a session attaches to the same query while another session is still runnin
   await ui.unmount()
 })
 
+test('findings that changed while My PRs was off show a fresh button when it comes back', async ($, on) => {
+  const thread = { id: 't1', isResolved: false, isOutdated: false, comments: { nodes: [{ author: { login: 'alice' } }] } }
+  const prs = [minePr(1, { reviewThreads: { totalCount: 1, nodes: [thread] } })]
+  const { ui, clock } = await mineSession($, on, prs, {}, { failAddress: true })
+  await ui.press({ key: 'mine-toggle' })
+  await ui.press({ key: 'findings-acme/app#1' })
+  await settle()
+  const findingsColor = async () => (await ui.find({ type: 'Text', text: '1 finding' }))?.props?.color
+  const reopen = async () => {
+    await queueSwitch($, 'mine off')
+    clock.now += 3 * 60_000
+    await queueSwitch($, 'mine on')
+    await settle()
+    await ui.press({ key: 'mine-toggle' })
+  }
+  expect(await findingsColor()).toBe('error')
+  // The same finding keeps the marker of the attempt at it.
+  await reopen()
+  expect(await findingsColor()).toBe('error')
+  // Another finding took its place, which nothing has been tried on.
+  thread.id = 't2'
+  await reopen()
+  expect(await findingsColor()).toBe('warning')
+  await ui.unmount()
+})
+
+test('a pull request v0.9.0 hid is forgotten once both lists of its query no longer show it', async ($, on) => {
+  // 43278213 is the query v0.9.0 stored for this session's directory, options and scopes.
+  const gone = { ref: 'acme/gone#9', query: '43278213' }
+  const elsewhere = { ref: 'acme/elsewhere#4', query: 'another-query' }
+  const store = new Map<string, unknown>([['hiddenRefs', [gone, elsewhere]]])
+  const { ui } = await scopeSession($, on, store, { args: 'reviews on' })
+  // That query covered both lists, so one of them alone does not prove the pull request is gone.
+  expect(store.get('hiddenRefs')).toEqual([gone, elsewhere])
+  await queueSwitch($, 'mine on')
+  await settle()
+  expect(store.get('hiddenRefs')).toEqual([elsewhere])
+  await ui.unmount()
+})
+
 test('a Repo scope does not forget a pull request hidden in another repository of its owner', async ($, on) => {
   const { ui, store } = await scopeSession($, on)
   await ui.press({ key: 'edit' })

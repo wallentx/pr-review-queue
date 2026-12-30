@@ -22,6 +22,8 @@ const NO_LISTS: Lists = { reviews: false, mine: false }
 const listsAtom = atom({ plugin: 'pr-review-queue', key: 'lists' } as const, NO_LISTS, { shape: 'lists-1' })
 /** Each list's pull requests in its last good result, kept while the list is off so their markers are too. */
 const seenAtom = atom({ plugin: 'pr-review-queue', key: 'seen' } as const, { reviews: [], mine: [] }, { shape: 'seen-1' })
+/** Each of my pull requests' findingsKey in the last good My PRs result, kept while the list is off or changing scope. */
+const findingKeysAtom = atom({ plugin: 'pr-review-queue', key: 'findingKeys' } as const, {}, { shape: 'finding-keys-1' })
 const isExpanded = atom({ plugin: 'pr-review-queue', key: 'isExpanded' } as const, false)
 // Change a tag when its value's fields change, so a stale stored value is dropped.
 const queue = atom({ plugin: 'pr-review-queue', key: 'queue' } as const, null, { shape: 'queue-2' })
@@ -322,13 +324,21 @@ type Ask = (argv: string[]) => Promise<Asked>
  * only through the hash.
  */
 async function keyOf($: EngineInterface, list: ListName, id: unknown[]): Promise<string> {
-  const identity = [
+  return `${list}-${hashOf(JSON.stringify([id, await identityOf($)]))}`
+}
+
+async function identityOf($: EngineInterface): Promise<(string | undefined)[]> {
+  return [
     await $.env.get('GH_TOKEN'),
     await $.env.get('GITHUB_TOKEN'),
     await $.env.get('GH_HOST'),
     await $.env.get('GH_CONFIG_DIR'),
   ]
-  return `${list}-${hashOf(JSON.stringify([id, identity]))}`
+}
+
+/** The name v0.9.0 gave this session's query, which covered both lists, to recognize what it hid. */
+async function oldKeyOf($: EngineInterface): Promise<string> {
+  return hashOf(JSON.stringify([queueArgv(config), config.workspace || sessionCwd, await identityOf($), scopes]))
 }
 
 /** The shared result's file, or undefined when neither XDG_CACHE_HOME nor HOME is set. */
@@ -922,18 +932,18 @@ async function apply<L extends ListName>(
 }
 
 async function applyMine($: EngineInterface, result: Mine): Promise<void> {
-  const before = await read($, mine)
   await update($, mine, () => result)
   if (result.kind !== 'ok') return
+  const before = new Map(Object.entries(await read($, findingKeysAtom)))
+  await update($, findingKeysAtom, () => Object.fromEntries(result.items.map(item => [refOf(item), item.findingsKey])))
   // A finished attempt at a pull request's findings is forgotten once its
   // findings change, so new findings show a fresh button and none show none.
-  const keys = new Map(before?.kind === 'ok' ? before.items.map(item => [refOf(item), item.findingsKey] as const) : [])
   const status = await read($, statuses)
   for (const item of result.items) {
     const ref = refOf(item)
     const state = status[ref]
     if (state === undefined || state === 'starting' || state === 'running') continue
-    if (item.findings === 0 || (keys.has(ref) && keys.get(ref) !== item.findingsKey)) await setStatus($, ref, undefined)
+    if (item.findings === 0 || (before.has(ref) && before.get(ref) !== item.findingsKey)) await setStatus($, ref, undefined)
   }
 }
 
@@ -948,13 +958,15 @@ async function forgetHidden($: EngineInterface, list: ListName, listed: Readonly
   const { key } = feeds[list]
   const isComplete = (r: Queue | Mine | null) => r?.kind === 'ok' && r.isComplete
   const isBoth = isComplete(await read($, queue)) && isComplete(await read($, mine))
+  const oldKey = await oldKeyOf($)
   const after = before.flatMap((entry): HiddenEntry[] => {
     if (entry.query === key) return listed.has(entry.ref) ? [entry] : []
     if (LISTS.some(name => entry.query.startsWith(`${name}-`))) return [entry]
     // An entry from before each list had its own file joins the list that shows
-    // it. One with no query at all is dropped once neither list does.
+    // it. One from this session's query, or with no query at all, is dropped
+    // once neither list does.
     if (listed.has(entry.ref)) return [{ ref: entry.ref, query: key }]
-    return entry.query === '' && isBoth ? [] : [entry]
+    return isBoth && (entry.query === '' || entry.query === oldKey) ? [] : [entry]
   })
   if (JSON.stringify(after) !== JSON.stringify(before)) await saveHidden($, after)
 }
