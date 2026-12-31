@@ -69,10 +69,24 @@ function sharedCache(
     if (text === undefined) throw new Error('ENOENT')
     return { value: text }
   })
+  // A file's version follows its text, so a change a test makes to the map counts as another writer's.
+  const texts: string[] = []
+  const versionOf = (path: string) => {
+    const text = files.get(path)
+    if (text === undefined) return 0
+    if (!texts.includes(text)) texts.push(text)
+    return texts.indexOf(text) + 1
+  }
+  on('fs.stat', (_, e) => {
+    const version = versionOf(e.path)
+    if (version === 0) throw new Error('ENOENT')
+    return { value: { kind: 'file', size: 1, mtimeMs: 1, isLink: false, realPath: e.path, version } }
+  })
   on('fs.write', (_, e) => {
     if (!isWritable) throw new Error('EACCES')
+    if (e.ifVersion !== undefined && e.ifVersion !== versionOf(e.path)) return { value: { isSet: false, version: versionOf(e.path) } }
     files.set(e.path, e.text)
-    return { value: undefined }
+    return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: versionOf(e.path) } }
   })
   on('clock.now', () => ({ value: clock.now }))
   on('clock.sleep', () => ({ value: undefined }))
@@ -1484,5 +1498,43 @@ test('a value that is not a scope is reported and the default is used', async ($
   })
   expect(searches.at(-1)).toBe('q=is:pr is:open draft:false archived:false author:@me sort:updated-desc')
   expect(toasts).toEqual(['PR review queue config.json: ~/src/infra_config has mine set to "everything", which is not repo, org or all.'])
+  await ui.unmount()
+})
+
+test('a scope picked while another session writes the scopes file keeps both changes', async ($, on) => {
+  const { ui, scopesFile, files } = await scopeSession($, on, undefined, { scopes: { directories: { '/work': { mine: 'org' } } } })
+  await ui.press({ key: 'mine-edit' })
+  // The other session's write lands after this one looked at the file and before it writes.
+  const get = files.get.bind(files)
+  let isPending = true
+  const getWhileOtherWrites = (path: string) => {
+    const text = get(path)
+    if (path === SCOPES_FILE && isPending) {
+      isPending = false
+      files.set(path, JSON.stringify({ directories: { '/work': { mine: 'all' }, '/other': { reviews: 'repo' } } }))
+    }
+    return text
+  }
+  Object.defineProperty(files, 'get', { value: getWhileOtherWrites })
+  await ui.press({ key: 'mine-scope-repo' })
+  await settle()
+  expect(isPending).toBe(false)
+  expect(scopesFile()).toEqual({ directories: { '/work': { mine: 'all' }, '/other': { reviews: 'repo' }, '~/src/infra_config': { mine: 'repo' } } })
+  await ui.unmount()
+})
+
+test('picking the scope already in use saves it for the directory without another check', async ($, on) => {
+  const { ui, searches, files, scopesFile } = await scopeSession($, on, undefined, { args: 'mine on' })
+  await ui.press({ key: 'mine-edit' })
+  await ui.press({ key: 'mine-scope-org' })
+  await settle()
+  expect(scopesFile()).toEqual({ directories: { '~/src/infra_config': { mine: 'org' } } })
+  expect(searches).toHaveLength(1)
+  expect(await ui.find({ type: 'Text', text: /Checking/ })).toBeFalsy()
+  // A default changed later no longer moves this directory.
+  files.set(SCOPES_FILE, JSON.stringify({ ...scopesFile(), default: { mine: 'all' } }))
+  await queueSwitch($, 'mine on')
+  await settle()
+  expect(searches).toHaveLength(1)
   await ui.unmount()
 })

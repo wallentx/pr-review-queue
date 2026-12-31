@@ -15,6 +15,10 @@ const CLAIM_MS = 150 * 1000
 const CLAIM_SETTLE_MS = 1000
 /** How long a shared file may fail to parse before a session writes over it. */
 const UNREADABLE_MS = 2 * TICK_MS
+/** How long to wait before reading a scopes file that did not parse once more. */
+const REREAD_MS = 250
+/** How many times a scope is saved again when another session changed the scopes file first. */
+const MAX_SAVES = 5
 const MAX_ROWS = 9
 const COMMAND = 'pr-queue'
 
@@ -395,7 +399,7 @@ let scopes: Scopes = DEFAULT_SCOPES
 let fileScopes: Scopes | undefined
 /** The last problem reported with the scopes file, so it is reported once. */
 let fileProblem: string | undefined
-/** The scopes file's last write, which the next one waits for so neither drops the other's change. */
+/** This session's last save to the scopes file, which the next waits for so the last scope picked is the one kept. */
 let saving: Promise<void> = Promise.resolve()
 /** Which lists are on; the lists atom mirrors it for drawing and keeps it across a hot reload. */
 let lists: Lists = NO_LISTS
@@ -673,16 +677,17 @@ function restart(list: ListName): void {
 
 /**
  * Sets one list's scope in this session and for its directory in the scopes
- * file, then checks again at once. The scope is part of the query, so the new result has its own shared file.
+ * file, then checks again at once. Picking the scope in use only saves it, so a
+ * later change to the file's default leaves this directory alone. The scope is part of the query, so the new result has its own shared file.
  */
 async function setScope($: EngineInterface, list: ListName, scope: Scope): Promise<void> {
-  if (scopes[list] === scope) return
+  const save = () => (saving = saving.then(() => saveScope($, list, scope)))
+  if (scopes[list] === scope) return save()
   scopes = { ...scopes, [list]: scope }
   restart(list)
   await update($, scopesAtom, () => scopes)
   await clearList($, list)
-  saving = saving.then(() => saveScope($, list, scope))
-  await saving
+  await save()
   void tick($)
 }
 
@@ -702,7 +707,14 @@ async function scopesFileOf($: EngineInterface): Promise<{ path?: string; home: 
 /** The scopes file's content, `{}` when there is none. Throws when it is not a JSON object. */
 async function readScopesFile($: EngineInterface, path: string): Promise<Json> {
   if (!(await $.fs.exists(path))) return {}
-  const data: unknown = JSON.parse(await $.fs.read(path))
+  let data: unknown
+  try {
+    data = JSON.parse(await $.fs.read(path))
+  } catch {
+    // Another session or an editor may be mid-write, so one more look decides.
+    await $.clock.sleep(REREAD_MS)
+    data = JSON.parse(await $.fs.read(path))
+  }
   if (!isObject(data)) throw new Error('it is not a JSON object')
   return data
 }
@@ -735,22 +747,41 @@ async function loadScopes($: EngineInterface): Promise<void> {
   for (const list of changed) await clearList($, list)
 }
 
-/** Writes one list's scope for this directory, leaving the rest of the file as the person has it. */
+/** The scopes file with one list's scope set for this directory, or the same object when it is set already. */
+function withScope(file: Json, home: string, list: ListName, scope: Scope): Json {
+  const directories = file.directories ?? {}
+  if (!isObject(directories)) throw new Error('directories is not an object')
+  const dir = absoluteDir(sessionCwd, home)
+  const isInHome = home !== '' && (dir === home || dir.startsWith(`${home}/`))
+  const key = keyForDir(directories, dir, home) ?? (isInHome ? `~${dir.slice(home.length)}` : dir)
+  const entry = directories[key] ?? {}
+  if (!isObject(entry)) throw new Error(`${key} is not an object`)
+  return entry[list] === scope ? file : { ...file, directories: { ...directories, [key]: { ...entry, [list]: scope } } }
+}
+
+/**
+ * Writes one list's scope for this directory, leaving the rest of the file as
+ * the person has it. The write lands only on the version that was read, so when
+ * another session changed the file first, its change is read and kept.
+ */
 async function saveScope($: EngineInterface, list: ListName, scope: Scope): Promise<void> {
   const { path, home } = await scopesFileOf($)
   try {
     if (path === undefined) throw new Error('neither XDG_CONFIG_HOME nor HOME is set')
-    // A file that does not parse throws here, so a mistake in it is never written over.
-    const file = await readScopesFile($, path)
-    const directories = file.directories ?? {}
-    if (!isObject(directories)) throw new Error('directories is not an object')
-    const dir = absoluteDir(sessionCwd, home)
-    const isInHome = home !== '' && (dir === home || dir.startsWith(`${home}/`))
-    const key = keyForDir(directories, dir, home) ?? (isInHome ? `~${dir.slice(home.length)}` : dir)
-    const entry = directories[key] ?? {}
-    if (!isObject(entry)) throw new Error(`${key} is not an object`)
-    const next = { ...file, directories: { ...directories, [key]: { ...entry, [list]: scope } } }
-    await $.fs.write(path, `${JSON.stringify(next, null, 2)}\n`)
+    for (let i = 0; i < MAX_SAVES; i++) {
+      // A versioned write refuses a link, such as one into a dotfiles repository, so it goes to where the link leads.
+      const isThere = await $.fs.exists(path)
+      const target = (isThere ? (await $.fs.stat(path, { resolve: true })).realPath : undefined) ?? path
+      const version = isThere ? (await $.fs.stat(target)).version : 0
+      if (version === undefined) throw new Error('its version is unknown')
+      // A file that does not parse throws here, so a mistake in it is never written over.
+      const file = await readScopesFile($, target)
+      const next = withScope(file, home, list, scope)
+      if (next === file) return
+      const { isSet } = await $.fs.write(target, `${JSON.stringify(next, null, 2)}\n`, { ifVersion: version })
+      if (isSet) return
+    }
+    throw new Error('other sessions kept changing it')
   } catch (err) {
     void $.ui.toast(`The scope applies to this session only, since config.json could not be saved (${err instanceof Error ? err.message.slice(0, 80) : 'unknown error'}).`)
   }
