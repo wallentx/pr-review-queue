@@ -21,6 +21,9 @@ const REREAD_MS = 250
 const MAX_SAVES = 5
 const MAX_ROWS = 9
 const COMMAND = 'pr-queue'
+/** The commands in commands/ that a hook answers, so that running one starts no turn. */
+const LIST_COMMANDS = { reviews: 'pr-review-queue:reviews', mine: 'pr-review-queue:mine' } as const
+const UNHIDE_COMMAND = 'pr-review-queue:unhide'
 
 const NO_LISTS: Lists = { reviews: false, mine: false }
 const listsAtom = atom({ plugin: 'pr-review-queue', key: 'lists' } as const, NO_LISTS, { shape: 'lists-1' })
@@ -691,6 +694,31 @@ async function setScope($: EngineInterface, list: ListName, scope: Scope): Promi
   void tick($)
 }
 
+/** Turns one list on or off, or both when none is named; no argument toggles. Returns what to tell the person. */
+async function switchLists($: EngineInterface, list: ListName | undefined, args: string, usage: string): Promise<string> {
+  const to = args.trim().toLowerCase()
+  if (to !== '' && to !== 'on' && to !== 'off') return `Usage: ${usage}. Nothing changed.`
+  const wanted = to === '' ? !(list ? lists[list] : isAnyOn(lists)) : to === 'on'
+  await setLists($, list ? { ...lists, [list]: wanted } : { reviews: wanted, mine: wanted })
+  if (!isAnyOn(lists)) return 'The PR review queue is off.'
+  const every = config.refreshMinutes === 1 ? 'minute' : `${config.refreshMinutes} minutes`
+  if (lists.reviews && lists.mine) return `The PR review queue is on. It checks your review queue every ${every}.`
+  const [shown, notShown] = lists.reviews ? ['Reviews waiting', 'My PRs'] : ['My PRs', 'Reviews waiting']
+  return `${shown} is on and ${notShown} is off. The queue checks every ${every}.`
+}
+
+/** Shows the hidden pull requests `args` names again, or all of them when it is blank. Returns what to tell the person. */
+async function unhide($: EngineInterface, args: string, usage: string): Promise<string> {
+  const named = new Set(refsIn(args).map(r => r.toLowerCase()))
+  if (named.size === 0 && args.trim() !== '') return `Usage: ${usage}. Nothing changed.`
+  const before = entriesOf(await $.store.get(HIDDEN_KEY))
+  const after = named.size > 0 ? before.filter(entry => !named.has(entry.ref.toLowerCase())) : []
+  await saveHidden($, after)
+  // Two queries can hide the same pull request, so pull requests are counted, not entries.
+  const count = new Set(before.map(entry => entry.ref)).size - new Set(after.map(entry => entry.ref)).size
+  return count === 0 ? 'No hidden pull request matched.' : `${count} hidden pull request${count === 1 ? ' is' : 's are'} shown again.`
+}
+
 /** Empties a list on screen, so it reads as checking until its next result. */
 async function clearList($: EngineInterface, list: ListName): Promise<void> {
   if (list === 'reviews') await update($, queue, () => null)
@@ -1211,6 +1239,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: COMMAND,
       description: 'Turn the PR review queue on or off (on, off, or no argument to toggle); put reviews or mine first to switch only the pull requests waiting on your review or only your own; unhide shows hidden pull requests again',
+      argumentHint: '[on|off]',
     })
     await $.tool.register({
       name: OFFER_TOOL,
@@ -1259,37 +1288,21 @@ export const register: Register = (on, options) => {
   })
 
   on('command.run', { command: COMMAND }, async ($, e) => {
-    const arg = e.args.trim().toLowerCase()
-    if (arg === 'unhide' || arg.startsWith('unhide ')) {
-      const before = entriesOf(await $.store.get(HIDDEN_KEY))
-      // `unhide owner/repo#N` shows one pull request again; `unhide` alone shows them all.
-      const named = new Set(refsIn(e.args).map(r => r.toLowerCase()))
-      const after = named.size > 0 ? before.filter(entry => !named.has(entry.ref.toLowerCase())) : []
-      await saveHidden($, after)
-      // Two queries can hide the same pull request, so pull requests are counted, not entries.
-      const count = new Set(before.map(entry => entry.ref)).size - new Set(after.map(entry => entry.ref)).size
-      return {
-        text:
-          count === 0
-            ? 'No hidden pull request matched.'
-            : `${count} hidden pull request${count === 1 ? ' is' : 's are'} shown again.`,
-      }
-    }
+    const [first, ...rest] = e.args.trim().split(/\s+/)
+    const word = first?.toLowerCase()
+    const usage = `/${COMMAND} [reviews|mine] [on|off], or /${COMMAND} unhide [owner/repo#N]`
+    if (word === 'unhide') return { text: await unhide($, rest.join(' '), usage) }
     // `reviews` or `mine` first switches that list alone; otherwise both switch together.
-    const words = arg.split(/\s+/).filter(Boolean)
-    const list = words[0] === 'reviews' || words[0] === 'mine' ? words.shift() as ListName : undefined
-    const [to, ...extra] = words
-    if (extra.length > 0 || (to !== undefined && to !== 'on' && to !== 'off')) {
-      return { text: `Usage: /${COMMAND} [reviews|mine] [on|off], or /${COMMAND} unhide [owner/repo#N]. Nothing changed.` }
-    }
-    const wanted = to === undefined ? !(list ? lists[list] : isAnyOn(lists)) : to === 'on'
-    await setLists($, list ? { ...lists, [list]: wanted } : { reviews: wanted, mine: wanted })
-    if (!isAnyOn(lists)) return { text: 'The PR review queue is off.' }
-    const every = config.refreshMinutes === 1 ? 'minute' : `${config.refreshMinutes} minutes`
-    if (lists.reviews && lists.mine) return { text: `The PR review queue is on. It checks your review queue every ${every}.` }
-    const [shown, notShown] = lists.reviews ? ['Reviews waiting', 'My PRs'] : ['My PRs', 'Reviews waiting']
-    return { text: `${shown} is on and ${notShown} is off. The queue checks every ${every}.` }
+    return { text: word === 'reviews' || word === 'mine' ? await switchLists($, word, rest.join(' '), usage) : await switchLists($, undefined, e.args, usage) }
   })
+  for (const list of LISTS) {
+    on('command.run', { command: LIST_COMMANDS[list] }, async ($, e) => ({
+      text: await switchLists($, list, e.args, `/${LIST_COMMANDS[list]} [on|off]`),
+    }))
+  }
+  on('command.run', { command: UNHIDE_COMMAND }, async ($, e) => ({
+    text: await unhide($, e.args, `/${UNHIDE_COMMAND} [owner/repo#N]`),
+  }))
 
   // A review started from the queue or typed by hand marks its PRs yellow.
   on('command.run', async ($, e, next) => {
