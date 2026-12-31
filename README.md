@@ -108,6 +108,24 @@ You set these on the install screen or later in `/config`.
 | `refreshMinutes` | `2` | How often, from 1 to 60 minutes, the queue runs `AID.review-queue` for a new result. Sessions that share a result fetch at most this often between them. |
 | `reviewCommand` | `pr-review-queue:review` | The slash command, without its slash, that picking a pull request runs. |
 
+## Scopes
+
+A list's scope is `repo` for the workspace's repository, `org` for its owners, or `all` for every repository. In a folder of repositories, such as `~/src`, `org` covers the owners `AID.review-queue` finds in them, and `repo` shows an error because the folder is not a repository itself.
+
+Each directory keeps its own scopes, and one file outside your repositories holds them all: `${XDG_CONFIG_HOME:-~/.config}/pr-review-queue/config.json`. Picking a scope with the `[Repo] [Org] [All]` buttons writes that list's scope for the session's directory, and creates the file the first time. You can also edit the file:
+
+```json
+{
+  "default": { "reviews": "org", "mine": "org" },
+  "directories": {
+    "~/src": { "reviews": "org", "mine": "all" },
+    "~/src/my-project": { "mine": "repo" }
+  }
+}
+```
+
+A directory is the one the session started in, as an absolute path or with `~`, and it does not cover the directories inside it. A list the directory leaves out uses `default`, and then `org`. Every key is optional. A session with a list on picks up an edit within 30 seconds. When the file does not parse, a toast says so, the session keeps its scopes, and the buttons change the scope for that session without writing over the file.
+
 ## Releases
 
 Each merge to `main` runs the Release workflow. The workflow reads the conventional commit types since the last `vX.Y.Z` tag and raises the version in `.claude-plugin/plugin.json`. A breaking change, written as `type!:` or with a `BREAKING CHANGE:` footer, raises the major version. A `feat` commit raises the minor version, and any other change raises the patch version. A merge commit counts through the pull request title it records. Tags that are not `vX.Y.Z`, or that are outside `main`'s history, do not count as releases. The workflow then commits `chore(release): vX.Y.Z` to `main`, tags it, and publishes a GitHub release with generated notes. `claude plugin update pr-review-queue@pr-review-queue` installs a new version only when this number changes, so pull requests leave the version alone. A version raised by hand in a merged pull request is used when it is higher than the computed one. When the version commit and tag were pushed but the GitHub release failed, rerunning the workflow publishes that release without another bump. Running the workflow from the Actions tab with a `bump` of `patch`, `minor`, or `major` overrides the commit types.

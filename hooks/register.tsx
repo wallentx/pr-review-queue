@@ -31,7 +31,6 @@ const mine = atom({ plugin: 'pr-review-queue', key: 'mine' } as const, null, { s
 const isMineExpanded = atom({ plugin: 'pr-review-queue', key: 'isMineExpanded' } as const, false)
 const DEFAULT_SCOPES: Scopes = { reviews: 'org', mine: 'org' }
 const scopesAtom = atom({ plugin: 'pr-review-queue', key: 'scopes' } as const, DEFAULT_SCOPES, { shape: 'scopes-1' })
-const SCOPES_KEY = 'scopes'
 /** The scope buttons, in the order they show, with their labels. */
 const SCOPE_LABELS: [Scope, string][] = [['repo', 'Repo'], ['org', 'Org'], ['all', 'All']]
 const statuses = atom({ plugin: 'pr-review-queue', key: 'statuses' } as const, {}, { shape: 'statuses-2' })
@@ -276,11 +275,37 @@ function queueArgv(config: Config, scope: Scope = 'org', repo?: string): string[
   return argv
 }
 
-/** Reads each list's scope from a stored value, keeping the default for anything else. */
-function scopesOf(stored: unknown): Scopes {
-  const valid = (s: unknown): s is Scope => s === 'repo' || s === 'org' || s === 'all'
-  const raw = stored && typeof stored === 'object' ? (stored as Record<string, unknown>) : {}
-  return { reviews: valid(raw.reviews) ? raw.reviews : 'org', mine: valid(raw.mine) ? raw.mine : 'org' }
+type Json = Record<string, unknown>
+const isObject = (value: unknown): value is Json => value !== null && typeof value === 'object' && !Array.isArray(value)
+
+/** A directory as the scopes file can name it: absolute, with ~ for the home directory and any trailing slash dropped. */
+function absoluteDir(dir: string, home: string): string {
+  const full = dir === '~' || dir.startsWith('~/') ? home + dir.slice(1) : dir
+  return full.replace(/(?<=.)\/+$/, '')
+}
+
+/** The scopes file's own key for a directory, however it spells it. */
+function keyForDir(directories: Json, dir: string, home: string): string | undefined {
+  return Object.keys(directories).find(key => absoluteDir(key, home) === absoluteDir(dir, home))
+}
+
+/**
+ * Each list's scope for a directory: the directory's own, then the file's
+ * default, then org. A value that is not a scope is skipped and reported.
+ */
+function scopesFor(file: Json, dir: string, home: string): { scopes: Scopes; problem?: string } {
+  const directories = isObject(file.directories) ? file.directories : {}
+  const key = keyForDir(directories, dir, home)
+  let problem = file.directories === undefined || isObject(file.directories) ? undefined : 'directories is not an object'
+  const scopeOf = (list: keyof Scopes): Scope => {
+    for (const [name, entry] of [[key, key === undefined ? undefined : directories[key]], ['default', file.default]] as const) {
+      const value = isObject(entry) ? entry[list] : undefined
+      if (value === 'repo' || value === 'org' || value === 'all') return value
+      if (value !== undefined) problem ??= `${name} has ${list} set to ${JSON.stringify(value)}, which is not repo, org or all`
+    }
+    return 'org'
+  }
+  return { scopes: { reviews: scopeOf('reviews'), mine: scopeOf('mine') }, problem }
 }
 
 /** The owner/repo a git remote URL names on GitHub, or undefined. */
@@ -364,8 +389,14 @@ type Feed = {
 }
 
 let config: Config = configOf(undefined)
-/** Each list's scope, as the store keeps it; the scopes atom mirrors it for drawing. */
+/** Each list's scope in this session; the scopes atom mirrors it for drawing. */
 let scopes: Scopes = DEFAULT_SCOPES
+/** What the scopes file last gave this directory, so only a change to the file replaces a scope picked here. */
+let fileScopes: Scopes | undefined
+/** The last problem reported with the scopes file, so it is reported once. */
+let fileProblem: string | undefined
+/** The scopes file's last write, which the next one waits for so neither drops the other's change. */
+let saving: Promise<void> = Promise.resolve()
 /** Which lists are on; the lists atom mirrors it for drawing and keeps it across a hot reload. */
 let lists: Lists = NO_LISTS
 /** The session's working directory, which the repo scope reads its repository from. */
@@ -442,6 +473,7 @@ async function setHidden($: EngineInterface, list: ListName, ref: string, isHidd
 
 async function tick($: EngineInterface): Promise<void> {
   await loadHidden($)
+  await loadScopes($)
   await reconcile($)
   await syncPulse($)
   // A fetch can outlast TICK_MS, and the claim already names this session, so
@@ -640,18 +672,88 @@ function restart(list: ListName): void {
 }
 
 /**
- * Sets one list's scope in this session and in the store, then checks again at
- * once. The scope is part of the query, so the new result has its own shared file.
+ * Sets one list's scope in this session and for its directory in the scopes
+ * file, then checks again at once. The scope is part of the query, so the new result has its own shared file.
  */
 async function setScope($: EngineInterface, list: ListName, scope: Scope): Promise<void> {
   if (scopes[list] === scope) return
   scopes = { ...scopes, [list]: scope }
   restart(list)
   await update($, scopesAtom, () => scopes)
-  await $.store.set(SCOPES_KEY, scopes).catch(() => undefined)
+  await clearList($, list)
+  saving = saving.then(() => saveScope($, list, scope))
+  await saving
+  void tick($)
+}
+
+/** Empties a list on screen, so it reads as checking until its next result. */
+async function clearList($: EngineInterface, list: ListName): Promise<void> {
   if (list === 'reviews') await update($, queue, () => null)
   else await update($, mine, () => null)
-  void tick($)
+}
+
+/** The scopes file, which the person can edit, and the home directory its ~ stands for. */
+async function scopesFileOf($: EngineInterface): Promise<{ path?: string; home: string }> {
+  const home = (await $.env.get('HOME')) ?? ''
+  const base = (await $.env.get('XDG_CONFIG_HOME')) || (home && `${home}/.config`)
+  return { path: base ? `${base}/pr-review-queue/config.json` : undefined, home }
+}
+
+/** The scopes file's content, `{}` when there is none. Throws when it is not a JSON object. */
+async function readScopesFile($: EngineInterface, path: string): Promise<Json> {
+  if (!(await $.fs.exists(path))) return {}
+  const data: unknown = JSON.parse(await $.fs.read(path))
+  if (!isObject(data)) throw new Error('it is not a JSON object')
+  return data
+}
+
+async function reportScopesFile($: EngineInterface, problem: string | undefined): Promise<void> {
+  if (problem !== undefined && problem !== fileProblem) void $.ui.toast(`PR review queue config.json: ${problem}.`)
+  fileProblem = problem
+}
+
+/**
+ * Takes this directory's scopes from the scopes file when the file gives other
+ * ones than it last did. A file that cannot be read keeps the current scopes.
+ */
+async function loadScopes($: EngineInterface): Promise<void> {
+  const { path, home } = await scopesFileOf($)
+  if (path === undefined) return
+  let found: ReturnType<typeof scopesFor>
+  try {
+    found = scopesFor(await readScopesFile($, path), sessionCwd, home)
+  } catch (err) {
+    return reportScopesFile($, `it could not be read (${err instanceof Error ? err.message.slice(0, 80) : 'unknown error'})`)
+  }
+  await reportScopesFile($, found.problem)
+  if (JSON.stringify(found.scopes) === JSON.stringify(fileScopes)) return
+  fileScopes = found.scopes
+  const changed = LISTS.filter(list => found.scopes[list] !== scopes[list])
+  scopes = found.scopes
+  changed.forEach(restart)
+  await update($, scopesAtom, () => scopes)
+  for (const list of changed) await clearList($, list)
+}
+
+/** Writes one list's scope for this directory, leaving the rest of the file as the person has it. */
+async function saveScope($: EngineInterface, list: ListName, scope: Scope): Promise<void> {
+  const { path, home } = await scopesFileOf($)
+  try {
+    if (path === undefined) throw new Error('neither XDG_CONFIG_HOME nor HOME is set')
+    // A file that does not parse throws here, so a mistake in it is never written over.
+    const file = await readScopesFile($, path)
+    const directories = file.directories ?? {}
+    if (!isObject(directories)) throw new Error('directories is not an object')
+    const dir = absoluteDir(sessionCwd, home)
+    const isInHome = home !== '' && (dir === home || dir.startsWith(`${home}/`))
+    const key = keyForDir(directories, dir, home) ?? (isInHome ? `~${dir.slice(home.length)}` : dir)
+    const entry = directories[key] ?? {}
+    if (!isObject(entry)) throw new Error(`${key} is not an object`)
+    const next = { ...file, directories: { ...directories, [key]: { ...entry, [list]: scope } } }
+    await $.fs.write(path, `${JSON.stringify(next, null, 2)}\n`)
+  } catch (err) {
+    void $.ui.toast(`The scope applies to this session only, since config.json could not be saved (${err instanceof Error ? err.message.slice(0, 80) : 'unknown error'}).`)
+  }
 }
 
 /** Opens one list's visibility and scope controls, given what is hidden now, or closes them with null. */
@@ -1112,7 +1214,9 @@ export const register: Register = (on, options) => {
     })
     sessionCwd = started.cwd
     workspaceRepo = undefined
-    scopes = scopesOf(await $.store.get(SCOPES_KEY).catch(() => undefined))
+    scopes = DEFAULT_SCOPES
+    fileScopes = undefined
+    await loadScopes($).catch(() => undefined)
     await update($, scopesAtom, () => scopes)
     lists = await read($, listsAtom)
     isCacheBroken = false
