@@ -1556,5 +1556,8 @@ test('each list and unhide have a command of their own that answers without a tu
   expect(await run('mine', 'unhide')).toBe('Usage: /pr-review-queue:mine [on|off]. Nothing changed.')
 
   expect(await run('unhide')).toBe('No hidden pull request matched.')
+  // A mistyped name must not count as none, which would show every hidden pull request again.
+  expect(await run('unhide', 'example/infra_config#')).toBe('Usage: /pr-review-queue:unhide [owner/repo#N]. Nothing changed.')
+  expect(((await queueSwitch($, 'unhide example/infra_config#')) as { text: string }).text).toStartWith('Usage: /pr-queue')
   await ui.unmount()
 })

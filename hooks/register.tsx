@@ -707,10 +707,11 @@ async function switchLists($: EngineInterface, list: ListName | undefined, args:
   return `${shown} is on and ${notShown} is off. The queue checks every ${every}.`
 }
 
-/** Shows the hidden pull requests `args` names again, or all of them when it names none. Returns what to tell the person. */
-async function unhide($: EngineInterface, args: string): Promise<string> {
-  const before = entriesOf(await $.store.get(HIDDEN_KEY))
+/** Shows the hidden pull requests `args` names again, or all of them when it is blank. Returns what to tell the person. */
+async function unhide($: EngineInterface, args: string, usage: string): Promise<string> {
   const named = new Set(refsIn(args).map(r => r.toLowerCase()))
+  if (named.size === 0 && args.trim() !== '') return `Usage: ${usage}. Nothing changed.`
+  const before = entriesOf(await $.store.get(HIDDEN_KEY))
   const after = named.size > 0 ? before.filter(entry => !named.has(entry.ref.toLowerCase())) : []
   await saveHidden($, after)
   // Two queries can hide the same pull request, so pull requests are counted, not entries.
@@ -1289,9 +1290,9 @@ export const register: Register = (on, options) => {
   on('command.run', { command: COMMAND }, async ($, e) => {
     const [first, ...rest] = e.args.trim().split(/\s+/)
     const word = first?.toLowerCase()
-    if (word === 'unhide') return { text: await unhide($, rest.join(' ')) }
-    // `reviews` or `mine` first switches that list alone; otherwise both switch together.
     const usage = `/${COMMAND} [reviews|mine] [on|off], or /${COMMAND} unhide [owner/repo#N]`
+    if (word === 'unhide') return { text: await unhide($, rest.join(' '), usage) }
+    // `reviews` or `mine` first switches that list alone; otherwise both switch together.
     return { text: word === 'reviews' || word === 'mine' ? await switchLists($, word, rest.join(' '), usage) : await switchLists($, undefined, e.args, usage) }
   })
   for (const list of LISTS) {
@@ -1299,7 +1300,9 @@ export const register: Register = (on, options) => {
       text: await switchLists($, list, e.args, `/${LIST_COMMANDS[list]} [on|off]`),
     }))
   }
-  on('command.run', { command: UNHIDE_COMMAND }, async ($, e) => ({ text: await unhide($, e.args) }))
+  on('command.run', { command: UNHIDE_COMMAND }, async ($, e) => ({
+    text: await unhide($, e.args, `/${UNHIDE_COMMAND} [owner/repo#N]`),
+  }))
 
   // A review started from the queue or typed by hand marks its PRs yellow.
   on('command.run', async ($, e, next) => {
