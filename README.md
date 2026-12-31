@@ -34,11 +34,14 @@ The queue has two lists, and each has its own switch. `Reviews waiting` holds th
 
 | Command | Effect |
 | --- | --- |
-| `/pr-queue reviews on` or `off` | Switches `Reviews waiting` and leaves `My PRs` as it is. |
-| `/pr-queue mine on` or `off` | Switches `My PRs` and leaves `Reviews waiting` as it is. |
-| `/pr-queue reviews` or `mine` | Toggles that list. |
+| `/pr-review-queue:reviews on` or `off` | Switches `Reviews waiting` and leaves `My PRs` as it is. |
+| `/pr-review-queue:mine on` or `off` | Switches `My PRs` and leaves `Reviews waiting` as it is. |
+| `/pr-review-queue:reviews` or `/pr-review-queue:mine` | Toggles that list. |
+| `/pr-review-queue:unhide` | Shows every hidden pull request again, or only the `owner/repo#N` you add. |
 | `/pr-queue on` or `off` | Switches both lists. |
 | `/pr-queue` | Turns both lists off when either is on, and both on otherwise. |
+
+The shorter `/pr-queue reviews`, `/pr-queue mine` and `/pr-queue unhide` do the same, but the command menu does not list them.
 
 A list that is off is neither checked nor drawn. Its review markers come back when you turn it on again.
 
@@ -56,7 +59,7 @@ Click the bold **** to show a regular-weight Octicons eye beside each pull re
 
 Each list has its own sidebar button. Clicking it opens that list and shows the eyes and the `[Repo] [Org] [All]` scope buttons for that list only, and the other list stays as it is. Collapsing a list closes its controls.
 
-The list keeps its queue order. When you open the controls, the list reserves space for previously hidden pull requests within its nine-row limit so you can restore them. A hidden pull request that stops waiting for your review, because you posted one or it was merged or closed, is forgotten after the next complete check of the query that hid it. Sessions with a different owner, workspace, or GitHub account run a different query, so their checks leave it hidden. `/pr-queue unhide owner/repo#N` restores one pull request from the prompt, and `/pr-queue unhide` restores them all.
+The list keeps its queue order. When you open the controls, the list reserves space for previously hidden pull requests within its nine-row limit so you can restore them. A hidden pull request that stops waiting for your review, because you posted one or it was merged or closed, is forgotten after the next complete check of the query that hid it. Sessions with a different owner, workspace, or GitHub account run a different query, so their checks leave it hidden. `/pr-review-queue:unhide owner/repo#N` restores one pull request from the prompt, and `/pr-review-queue:unhide` restores them all.
 
 | Marker | Meaning |
 | --- | --- |
@@ -107,6 +110,24 @@ You set these on the install screen or later in `/config`.
 | `workspace` | empty | An absolute directory to infer the owner from. Empty uses the session's working directory. |
 | `refreshMinutes` | `2` | How often, from 1 to 60 minutes, the queue runs `AID.review-queue` for a new result. Sessions that share a result fetch at most this often between them. |
 | `reviewCommand` | `pr-review-queue:review` | The slash command, without its slash, that picking a pull request runs. |
+
+## Scopes
+
+A list's scope is `repo` for the workspace's repository, `org` for its owners, or `all` for every repository. In a folder of repositories, such as `~/src`, `org` covers the owners `AID.review-queue` finds in them, and `repo` shows an error because the folder is not a repository itself.
+
+Each directory keeps its own scopes, and one file outside your repositories holds them all: `${XDG_CONFIG_HOME:-~/.config}/pr-review-queue/config.json`. Picking a scope with the `[Repo] [Org] [All]` buttons writes that list's scope for the session's directory, and creates the file the first time. You can also edit the file:
+
+```json
+{
+  "default": { "reviews": "org", "mine": "org" },
+  "directories": {
+    "~/src": { "reviews": "org", "mine": "all" },
+    "~/src/my-project": { "mine": "repo" }
+  }
+}
+```
+
+A directory is the one the session started in, as an absolute path or with `~`, and it does not cover the directories inside it. A list the directory leaves out uses `default`, and then `org`. Every key is optional. A session with a list on picks up an edit within 30 seconds. When the file does not parse, a toast says so, the session keeps its scopes, and the buttons change the scope for that session without writing over the file.
 
 ## Releases
 

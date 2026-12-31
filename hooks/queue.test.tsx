@@ -69,10 +69,24 @@ function sharedCache(
     if (text === undefined) throw new Error('ENOENT')
     return { value: text }
   })
+  // A file's version follows its text, so a change a test makes to the map counts as another writer's.
+  const texts: string[] = []
+  const versionOf = (path: string) => {
+    const text = files.get(path)
+    if (text === undefined) return 0
+    if (!texts.includes(text)) texts.push(text)
+    return texts.indexOf(text) + 1
+  }
+  on('fs.stat', (_, e) => {
+    const version = versionOf(e.path)
+    if (version === 0) throw new Error('ENOENT')
+    return { value: { kind: 'file', size: 1, mtimeMs: 1, isLink: false, realPath: e.path, version } }
+  })
   on('fs.write', (_, e) => {
     if (!isWritable) throw new Error('EACCES')
+    if (e.ifVersion !== undefined && e.ifVersion !== versionOf(e.path)) return { value: { isSet: false, version: versionOf(e.path) } }
     files.set(e.path, e.text)
-    return { value: undefined }
+    return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: versionOf(e.path) } }
   })
   on('clock.now', () => ({ value: clock.now }))
   on('clock.sleep', () => ({ value: undefined }))
@@ -1125,14 +1139,18 @@ async function bothSession($: Parameters<Body>[0], on: On) {
   return { ui }
 }
 
+const SCOPES_FILE = '/home/me/.config/pr-review-queue/config.json'
+
 /** A session whose workspace is example/infra_config, recording each AID run and My PRs search. */
 async function scopeSession(
   $: Parameters<Body>[0],
   on: On,
   store = new Map<string, unknown>(),
-  { hasOrigin = true, args = 'on' }: { hasOrigin?: boolean; args?: string } = {},
+  { hasOrigin = true, args = 'on', scopes }: { hasOrigin?: boolean; args?: string; scopes?: string | object } = {},
 ) {
   const files = new Map<string, string>()
+  if (scopes !== undefined) files.set(SCOPES_FILE, typeof scopes === 'string' ? scopes : JSON.stringify(scopes))
+  const toasts: string[] = []
   const aid: string[][] = []
   const searches: string[] = []
   const workspace = { owner: 'example' }
@@ -1144,7 +1162,7 @@ async function scopeSession(
   }
   on('command.register', () => ({ value: { command: 'pr-queue' } }))
   on('clock.every', () => ({ value: undefined }))
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_, e) => (toasts.push(String(e.text)), { value: undefined }))
   sharedCache(on, files, { now: 1_000_000 }, true, {}, store)
   on('process.run', (_, e) => {
     if (e.argv[0] === 'git') {
@@ -1168,11 +1186,12 @@ async function scopeSession(
     await queueSwitch($, args)
     await settle()
   }
-  return { ui, store, aid, searches, files, answer, openIn }
+  const scopesFile = () => JSON.parse(files.get(SCOPES_FILE)!)
+  return { ui, store, aid, searches, files, answer, openIn, toasts, scopesFile }
 }
 
 test('the scope buttons show beside a list while its eyes do, and a picked scope is kept and used', async ($, on) => {
-  const { ui, store, aid, searches } = await scopeSession($, on)
+  const { ui, aid, searches, scopesFile } = await scopeSession($, on)
   expect(searches.at(-1)).toBe('q=is:pr is:open draft:false archived:false author:@me user:example sort:updated-desc')
   expect(await ui.find({ type: 'Button', key: 'scope-repo' })).toBeFalsy()
 
@@ -1193,7 +1212,8 @@ test('the scope buttons show beside a list while its eyes do, and a picked scope
   await settle()
   expect(aid).toEqual([['AID.review-queue', '--json']])
   expect(searches.at(-1)).toBe('q=is:pr is:open draft:false archived:false author:@me user:example sort:updated-desc')
-  expect(store.get('scopes')).toEqual({ reviews: 'repo', mine: 'org' })
+  // Only the scope that was picked is written, under the session's directory.
+  expect(scopesFile()).toEqual({ directories: { '~/src/infra_config': { reviews: 'repo' } } })
   lines = await linesOf(ui)
   expect(lines[0]).toContain('Reviews waiting: 1')
   expect(await ui.find({ type: 'Button', key: A })).toBeTruthy()
@@ -1209,20 +1229,19 @@ test('the scope buttons show beside a list while its eyes do, and a picked scope
   await settle()
   expect(aid.at(-1)).toEqual(['AID.review-queue', '--json', '--workspace', '/'])
   expect(searches.at(-1)).toBe('q=is:pr is:open draft:false archived:false author:@me sort:updated-desc')
-  expect(store.get('scopes')).toEqual({ reviews: 'all', mine: 'all' })
+  expect(scopesFile()).toEqual({ directories: { '~/src/infra_config': { reviews: 'all', mine: 'all' } } })
   await ui.unmount()
 })
 
-test('a new session uses the scopes an earlier one kept', async ($, on) => {
-  const store = new Map<string, unknown>([['scopes', { reviews: 'all', mine: 'repo' }]])
-  const { ui, aid, searches } = await scopeSession($, on, store)
+test('a new session uses the scopes the file gives its directory', async ($, on) => {
+  const { ui, aid, searches } = await scopeSession($, on, undefined, { scopes: { directories: { '/home/me/src/infra_config/': { reviews: 'all', mine: 'repo' } } } })
   expect(aid[0]).toEqual(['AID.review-queue', '--json', '--workspace', '/'])
   expect(searches[0]).toBe('q=is:pr is:open draft:false archived:false author:@me repo:example/infra_config sort:updated-desc')
   await ui.unmount()
 })
 
 test('a Repo review scope with no GitHub remote leaves the Org My PRs search working', async ($, on) => {
-  const { ui, searches } = await scopeSession($, on, new Map<string, unknown>([['scopes', { reviews: 'repo', mine: 'org' }]]), { hasOrigin: false })
+  const { ui, searches } = await scopeSession($, on, undefined, { hasOrigin: false, scopes: { default: { reviews: 'repo' } } })
   const lines = await linesOf(ui)
   expect(lines[0]).toEndWith('The PR review check failed: the workspace has no GitHub repository')
   expect(searches[0]).toBe('q=is:pr is:open draft:false archived:false author:@me user:example sort:updated-desc')
@@ -1415,5 +1434,130 @@ test('a finished review keeps its marker while its list is off and the other is 
   await settle()
   await ui.press({ key: 'toggle' })
   expect(await dotOf(ui)).toEqual({ glyph: '●', color: 'success' })
+  await ui.unmount()
+})
+
+test('each directory keeps its own scopes, and one with none uses the default', async ($, on) => {
+  const { ui, searches, openIn, scopesFile } = await scopeSession($, on, undefined, { args: 'mine on' })
+  await ui.press({ key: 'mine-edit' })
+  await ui.press({ key: 'mine-scope-repo' })
+  await settle()
+  expect(searches.at(-1)).toContain('repo:example/infra_config')
+  // The folder of repositories is not affected by the scope picked inside one of them.
+  await openIn('/home/me/src', 'acme', 'mine on')
+  expect(searches.at(-1)).toContain('user:acme')
+  expect((await linesOf(ui)).join('')).not.toContain('failed')
+  await ui.press({ key: 'mine-edit' })
+  await ui.press({ key: 'mine-scope-all' })
+  await settle()
+  expect(scopesFile()).toEqual({ directories: { '~/src/infra_config': { mine: 'repo' }, '~/src': { mine: 'all' } } })
+  await ui.unmount()
+})
+
+test('a picked scope keeps the rest of the scopes file, including how it names the directory', async ($, on) => {
+  const scopes = { note: 'mine', default: { reviews: 'all' }, directories: { '/work': { mine: 'all' }, '/home/me/src/infra_config': { reviews: 'org' } } }
+  const { ui, scopesFile, files } = await scopeSession($, on, undefined, { scopes })
+  await ui.press({ key: 'mine-edit' })
+  await ui.press({ key: 'mine-scope-repo' })
+  await settle()
+  expect(scopesFile()).toEqual({ ...scopes, directories: { ...scopes.directories, '/home/me/src/infra_config': { reviews: 'org', mine: 'repo' } } })
+  expect(files.get(SCOPES_FILE)).toContain('\n  "directories": {\n')
+  await ui.unmount()
+})
+
+test('an edit to the scopes file reaches an open session on its next check', async ($, on) => {
+  const { ui, searches, files } = await scopeSession($, on, undefined, { args: 'mine on' })
+  expect(searches.at(-1)).toContain('user:example')
+  files.set(SCOPES_FILE, JSON.stringify({ directories: { '~/src/infra_config': { mine: 'repo' } } }))
+  // Turning on a list that is on already starts a check, as the timer does.
+  await queueSwitch($, 'mine on')
+  await settle()
+  expect(searches.at(-1)).toContain('repo:example/infra_config')
+  await ui.unmount()
+})
+
+test('a scopes file with a mistake is reported and never written over', async ($, on) => {
+  const broken = '{ "directories": { "~/src/infra_config": { "mine": "repo" }, } }'
+  const { ui, searches, files, toasts } = await scopeSession($, on, undefined, { args: 'mine on', scopes: broken })
+  expect(searches.at(-1)).toContain('user:example')
+  expect(toasts.filter(text => text.includes('config.json: it could not be read'))).toHaveLength(1)
+  // A scope picked meanwhile works in this session and leaves the file alone.
+  await ui.press({ key: 'mine-edit' })
+  await ui.press({ key: 'mine-scope-all' })
+  await settle()
+  expect(searches.at(-1)).not.toContain('user:example')
+  expect(toasts.some(text => text.startsWith('The scope applies to this session only'))).toBe(true)
+  expect(files.get(SCOPES_FILE)).toBe(broken)
+  await ui.unmount()
+})
+
+test('a value that is not a scope is reported and the default is used', async ($, on) => {
+  const { ui, searches, toasts } = await scopeSession($, on, undefined, {
+    args: 'mine on',
+    scopes: { default: { mine: 'all' }, directories: { '~/src/infra_config': { mine: 'everything' } } },
+  })
+  expect(searches.at(-1)).toBe('q=is:pr is:open draft:false archived:false author:@me sort:updated-desc')
+  expect(toasts).toEqual(['PR review queue config.json: ~/src/infra_config has mine set to "everything", which is not repo, org or all.'])
+  await ui.unmount()
+})
+
+test('a scope picked while another session writes the scopes file keeps both changes', async ($, on) => {
+  const { ui, scopesFile, files } = await scopeSession($, on, undefined, { scopes: { directories: { '/work': { mine: 'org' } } } })
+  await ui.press({ key: 'mine-edit' })
+  // The other session's write lands after this one looked at the file and before it writes.
+  const get = files.get.bind(files)
+  let isPending = true
+  const getWhileOtherWrites = (path: string) => {
+    const text = get(path)
+    if (path === SCOPES_FILE && isPending) {
+      isPending = false
+      files.set(path, JSON.stringify({ directories: { '/work': { mine: 'all' }, '/other': { reviews: 'repo' } } }))
+    }
+    return text
+  }
+  Object.defineProperty(files, 'get', { value: getWhileOtherWrites })
+  await ui.press({ key: 'mine-scope-repo' })
+  await settle()
+  expect(isPending).toBe(false)
+  expect(scopesFile()).toEqual({ directories: { '/work': { mine: 'all' }, '/other': { reviews: 'repo' }, '~/src/infra_config': { mine: 'repo' } } })
+  await ui.unmount()
+})
+
+test('picking the scope already in use saves it for the directory without another check', async ($, on) => {
+  const { ui, searches, files, scopesFile } = await scopeSession($, on, undefined, { args: 'mine on' })
+  await ui.press({ key: 'mine-edit' })
+  await ui.press({ key: 'mine-scope-org' })
+  await settle()
+  expect(scopesFile()).toEqual({ directories: { '~/src/infra_config': { mine: 'org' } } })
+  expect(searches).toHaveLength(1)
+  expect(await ui.find({ type: 'Text', text: /Checking/ })).toBeFalsy()
+  // A default changed later no longer moves this directory.
+  files.set(SCOPES_FILE, JSON.stringify({ ...scopesFile(), default: { mine: 'all' } }))
+  await queueSwitch($, 'mine on')
+  await settle()
+  expect(searches).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('each list and unhide have a command of their own that answers without a turn', async ($, on) => {
+  const { ui } = await scopeSession($, on, undefined, { args: 'off' })
+  // No hook stands in for the engine's own run, so a command passed on to it would fail here.
+  const run = async (name: string, args = '') => {
+    const { text } = await $.command.run({ command: `pr-review-queue:${name}`, args } as Parameters<typeof $.command.run>[0])
+    await settle()
+    return text
+  }
+  expect(await run('mine')).toStartWith('My PRs is on and Reviews waiting is off.')
+  expect(await run('reviews', 'on')).toStartWith('The PR review queue is on.')
+  expect(await run('mine', ' OFF ')).toStartWith('Reviews waiting is on and My PRs is off.')
+  expect(await run('reviews')).toBe('The PR review queue is off.')
+  // An argument meant for /pr-queue is not read as a second list.
+  expect(await run('reviews', 'mine')).toBe('Usage: /pr-review-queue:reviews [on|off]. Nothing changed.')
+  expect(await run('mine', 'unhide')).toBe('Usage: /pr-review-queue:mine [on|off]. Nothing changed.')
+
+  expect(await run('unhide')).toBe('No hidden pull request matched.')
+  // A mistyped name must not count as none, which would show every hidden pull request again.
+  expect(await run('unhide', 'example/infra_config#')).toBe('Usage: /pr-review-queue:unhide [owner/repo#N]. Nothing changed.')
+  expect(((await queueSwitch($, 'unhide example/infra_config#')) as { text: string }).text).toStartWith('Usage: /pr-queue')
   await ui.unmount()
 })

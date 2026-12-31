@@ -15,8 +15,15 @@ const CLAIM_MS = 150 * 1000
 const CLAIM_SETTLE_MS = 1000
 /** How long a shared file may fail to parse before a session writes over it. */
 const UNREADABLE_MS = 2 * TICK_MS
+/** How long to wait before reading a scopes file that did not parse once more. */
+const REREAD_MS = 250
+/** How many times a scope is saved again when another session changed the scopes file first. */
+const MAX_SAVES = 5
 const MAX_ROWS = 9
 const COMMAND = 'pr-queue'
+/** The commands in commands/ that a hook answers, so that running one starts no turn. */
+const LIST_COMMANDS = { reviews: 'pr-review-queue:reviews', mine: 'pr-review-queue:mine' } as const
+const UNHIDE_COMMAND = 'pr-review-queue:unhide'
 
 const NO_LISTS: Lists = { reviews: false, mine: false }
 const listsAtom = atom({ plugin: 'pr-review-queue', key: 'lists' } as const, NO_LISTS, { shape: 'lists-1' })
@@ -31,7 +38,6 @@ const mine = atom({ plugin: 'pr-review-queue', key: 'mine' } as const, null, { s
 const isMineExpanded = atom({ plugin: 'pr-review-queue', key: 'isMineExpanded' } as const, false)
 const DEFAULT_SCOPES: Scopes = { reviews: 'org', mine: 'org' }
 const scopesAtom = atom({ plugin: 'pr-review-queue', key: 'scopes' } as const, DEFAULT_SCOPES, { shape: 'scopes-1' })
-const SCOPES_KEY = 'scopes'
 /** The scope buttons, in the order they show, with their labels. */
 const SCOPE_LABELS: [Scope, string][] = [['repo', 'Repo'], ['org', 'Org'], ['all', 'All']]
 const statuses = atom({ plugin: 'pr-review-queue', key: 'statuses' } as const, {}, { shape: 'statuses-2' })
@@ -276,11 +282,37 @@ function queueArgv(config: Config, scope: Scope = 'org', repo?: string): string[
   return argv
 }
 
-/** Reads each list's scope from a stored value, keeping the default for anything else. */
-function scopesOf(stored: unknown): Scopes {
-  const valid = (s: unknown): s is Scope => s === 'repo' || s === 'org' || s === 'all'
-  const raw = stored && typeof stored === 'object' ? (stored as Record<string, unknown>) : {}
-  return { reviews: valid(raw.reviews) ? raw.reviews : 'org', mine: valid(raw.mine) ? raw.mine : 'org' }
+type Json = Record<string, unknown>
+const isObject = (value: unknown): value is Json => value !== null && typeof value === 'object' && !Array.isArray(value)
+
+/** A directory as the scopes file can name it: absolute, with ~ for the home directory and any trailing slash dropped. */
+function absoluteDir(dir: string, home: string): string {
+  const full = dir === '~' || dir.startsWith('~/') ? home + dir.slice(1) : dir
+  return full.replace(/(?<=.)\/+$/, '')
+}
+
+/** The scopes file's own key for a directory, however it spells it. */
+function keyForDir(directories: Json, dir: string, home: string): string | undefined {
+  return Object.keys(directories).find(key => absoluteDir(key, home) === absoluteDir(dir, home))
+}
+
+/**
+ * Each list's scope for a directory: the directory's own, then the file's
+ * default, then org. A value that is not a scope is skipped and reported.
+ */
+function scopesFor(file: Json, dir: string, home: string): { scopes: Scopes; problem?: string } {
+  const directories = isObject(file.directories) ? file.directories : {}
+  const key = keyForDir(directories, dir, home)
+  let problem = file.directories === undefined || isObject(file.directories) ? undefined : 'directories is not an object'
+  const scopeOf = (list: keyof Scopes): Scope => {
+    for (const [name, entry] of [[key, key === undefined ? undefined : directories[key]], ['default', file.default]] as const) {
+      const value = isObject(entry) ? entry[list] : undefined
+      if (value === 'repo' || value === 'org' || value === 'all') return value
+      if (value !== undefined) problem ??= `${name} has ${list} set to ${JSON.stringify(value)}, which is not repo, org or all`
+    }
+    return 'org'
+  }
+  return { scopes: { reviews: scopeOf('reviews'), mine: scopeOf('mine') }, problem }
 }
 
 /** The owner/repo a git remote URL names on GitHub, or undefined. */
@@ -364,8 +396,14 @@ type Feed = {
 }
 
 let config: Config = configOf(undefined)
-/** Each list's scope, as the store keeps it; the scopes atom mirrors it for drawing. */
+/** Each list's scope in this session; the scopes atom mirrors it for drawing. */
 let scopes: Scopes = DEFAULT_SCOPES
+/** What the scopes file last gave this directory, so only a change to the file replaces a scope picked here. */
+let fileScopes: Scopes | undefined
+/** The last problem reported with the scopes file, so it is reported once. */
+let fileProblem: string | undefined
+/** This session's last save to the scopes file, which the next waits for so the last scope picked is the one kept. */
+let saving: Promise<void> = Promise.resolve()
 /** Which lists are on; the lists atom mirrors it for drawing and keeps it across a hot reload. */
 let lists: Lists = NO_LISTS
 /** The session's working directory, which the repo scope reads its repository from. */
@@ -442,6 +480,7 @@ async function setHidden($: EngineInterface, list: ListName, ref: string, isHidd
 
 async function tick($: EngineInterface): Promise<void> {
   await loadHidden($)
+  await loadScopes($)
   await reconcile($)
   await syncPulse($)
   // A fetch can outlast TICK_MS, and the claim already names this session, so
@@ -640,18 +679,140 @@ function restart(list: ListName): void {
 }
 
 /**
- * Sets one list's scope in this session and in the store, then checks again at
- * once. The scope is part of the query, so the new result has its own shared file.
+ * Sets one list's scope in this session and for its directory in the scopes
+ * file, then checks again at once. Picking the scope in use only saves it, so a
+ * later change to the file's default leaves this directory alone. The scope is part of the query, so the new result has its own shared file.
  */
 async function setScope($: EngineInterface, list: ListName, scope: Scope): Promise<void> {
-  if (scopes[list] === scope) return
+  const save = () => (saving = saving.then(() => saveScope($, list, scope)))
+  if (scopes[list] === scope) return save()
   scopes = { ...scopes, [list]: scope }
   restart(list)
   await update($, scopesAtom, () => scopes)
-  await $.store.set(SCOPES_KEY, scopes).catch(() => undefined)
+  await clearList($, list)
+  await save()
+  void tick($)
+}
+
+/** Turns one list on or off, or both when none is named; no argument toggles. Returns what to tell the person. */
+async function switchLists($: EngineInterface, list: ListName | undefined, args: string, usage: string): Promise<string> {
+  const to = args.trim().toLowerCase()
+  if (to !== '' && to !== 'on' && to !== 'off') return `Usage: ${usage}. Nothing changed.`
+  const wanted = to === '' ? !(list ? lists[list] : isAnyOn(lists)) : to === 'on'
+  await setLists($, list ? { ...lists, [list]: wanted } : { reviews: wanted, mine: wanted })
+  if (!isAnyOn(lists)) return 'The PR review queue is off.'
+  const every = config.refreshMinutes === 1 ? 'minute' : `${config.refreshMinutes} minutes`
+  if (lists.reviews && lists.mine) return `The PR review queue is on. It checks your review queue every ${every}.`
+  const [shown, notShown] = lists.reviews ? ['Reviews waiting', 'My PRs'] : ['My PRs', 'Reviews waiting']
+  return `${shown} is on and ${notShown} is off. The queue checks every ${every}.`
+}
+
+/** Shows the hidden pull requests `args` names again, or all of them when it is blank. Returns what to tell the person. */
+async function unhide($: EngineInterface, args: string, usage: string): Promise<string> {
+  const named = new Set(refsIn(args).map(r => r.toLowerCase()))
+  if (named.size === 0 && args.trim() !== '') return `Usage: ${usage}. Nothing changed.`
+  const before = entriesOf(await $.store.get(HIDDEN_KEY))
+  const after = named.size > 0 ? before.filter(entry => !named.has(entry.ref.toLowerCase())) : []
+  await saveHidden($, after)
+  // Two queries can hide the same pull request, so pull requests are counted, not entries.
+  const count = new Set(before.map(entry => entry.ref)).size - new Set(after.map(entry => entry.ref)).size
+  return count === 0 ? 'No hidden pull request matched.' : `${count} hidden pull request${count === 1 ? ' is' : 's are'} shown again.`
+}
+
+/** Empties a list on screen, so it reads as checking until its next result. */
+async function clearList($: EngineInterface, list: ListName): Promise<void> {
   if (list === 'reviews') await update($, queue, () => null)
   else await update($, mine, () => null)
-  void tick($)
+}
+
+/** The scopes file, which the person can edit, and the home directory its ~ stands for. */
+async function scopesFileOf($: EngineInterface): Promise<{ path?: string; home: string }> {
+  const home = (await $.env.get('HOME')) ?? ''
+  const base = (await $.env.get('XDG_CONFIG_HOME')) || (home && `${home}/.config`)
+  return { path: base ? `${base}/pr-review-queue/config.json` : undefined, home }
+}
+
+/** The scopes file's content, `{}` when there is none. Throws when it is not a JSON object. */
+async function readScopesFile($: EngineInterface, path: string): Promise<Json> {
+  if (!(await $.fs.exists(path))) return {}
+  let data: unknown
+  try {
+    data = JSON.parse(await $.fs.read(path))
+  } catch {
+    // Another session or an editor may be mid-write, so one more look decides.
+    await $.clock.sleep(REREAD_MS)
+    data = JSON.parse(await $.fs.read(path))
+  }
+  if (!isObject(data)) throw new Error('it is not a JSON object')
+  return data
+}
+
+async function reportScopesFile($: EngineInterface, problem: string | undefined): Promise<void> {
+  if (problem !== undefined && problem !== fileProblem) void $.ui.toast(`PR review queue config.json: ${problem}.`)
+  fileProblem = problem
+}
+
+/**
+ * Takes this directory's scopes from the scopes file when the file gives other
+ * ones than it last did. A file that cannot be read keeps the current scopes.
+ */
+async function loadScopes($: EngineInterface): Promise<void> {
+  const { path, home } = await scopesFileOf($)
+  if (path === undefined) return
+  let found: ReturnType<typeof scopesFor>
+  try {
+    found = scopesFor(await readScopesFile($, path), sessionCwd, home)
+  } catch (err) {
+    return reportScopesFile($, `it could not be read (${err instanceof Error ? err.message.slice(0, 80) : 'unknown error'})`)
+  }
+  await reportScopesFile($, found.problem)
+  if (JSON.stringify(found.scopes) === JSON.stringify(fileScopes)) return
+  fileScopes = found.scopes
+  const changed = LISTS.filter(list => found.scopes[list] !== scopes[list])
+  scopes = found.scopes
+  changed.forEach(restart)
+  await update($, scopesAtom, () => scopes)
+  for (const list of changed) await clearList($, list)
+}
+
+/** The scopes file with one list's scope set for this directory, or the same object when it is set already. */
+function withScope(file: Json, home: string, list: ListName, scope: Scope): Json {
+  const directories = file.directories ?? {}
+  if (!isObject(directories)) throw new Error('directories is not an object')
+  const dir = absoluteDir(sessionCwd, home)
+  const isInHome = home !== '' && (dir === home || dir.startsWith(`${home}/`))
+  const key = keyForDir(directories, dir, home) ?? (isInHome ? `~${dir.slice(home.length)}` : dir)
+  const entry = directories[key] ?? {}
+  if (!isObject(entry)) throw new Error(`${key} is not an object`)
+  return entry[list] === scope ? file : { ...file, directories: { ...directories, [key]: { ...entry, [list]: scope } } }
+}
+
+/**
+ * Writes one list's scope for this directory, leaving the rest of the file as
+ * the person has it. The write lands only on the version that was read, so when
+ * another session changed the file first, its change is read and kept.
+ */
+async function saveScope($: EngineInterface, list: ListName, scope: Scope): Promise<void> {
+  const { path, home } = await scopesFileOf($)
+  try {
+    if (path === undefined) throw new Error('neither XDG_CONFIG_HOME nor HOME is set')
+    for (let i = 0; i < MAX_SAVES; i++) {
+      // A versioned write refuses a link, such as one into a dotfiles repository, so it goes to where the link leads.
+      const isThere = await $.fs.exists(path)
+      const target = (isThere ? (await $.fs.stat(path, { resolve: true })).realPath : undefined) ?? path
+      const version = isThere ? (await $.fs.stat(target)).version : 0
+      if (version === undefined) throw new Error('its version is unknown')
+      // A file that does not parse throws here, so a mistake in it is never written over.
+      const file = await readScopesFile($, target)
+      const next = withScope(file, home, list, scope)
+      if (next === file) return
+      const { isSet } = await $.fs.write(target, `${JSON.stringify(next, null, 2)}\n`, { ifVersion: version })
+      if (isSet) return
+    }
+    throw new Error('other sessions kept changing it')
+  } catch (err) {
+    void $.ui.toast(`The scope applies to this session only, since config.json could not be saved (${err instanceof Error ? err.message.slice(0, 80) : 'unknown error'}).`)
+  }
 }
 
 /** Opens one list's visibility and scope controls, given what is hidden now, or closes them with null. */
@@ -1078,6 +1239,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: COMMAND,
       description: 'Turn the PR review queue on or off (on, off, or no argument to toggle); put reviews or mine first to switch only the pull requests waiting on your review or only your own; unhide shows hidden pull requests again',
+      argumentHint: '[on|off]',
     })
     await $.tool.register({
       name: OFFER_TOOL,
@@ -1112,7 +1274,9 @@ export const register: Register = (on, options) => {
     })
     sessionCwd = started.cwd
     workspaceRepo = undefined
-    scopes = scopesOf(await $.store.get(SCOPES_KEY).catch(() => undefined))
+    scopes = DEFAULT_SCOPES
+    fileScopes = undefined
+    await loadScopes($).catch(() => undefined)
     await update($, scopesAtom, () => scopes)
     lists = await read($, listsAtom)
     isCacheBroken = false
@@ -1124,37 +1288,21 @@ export const register: Register = (on, options) => {
   })
 
   on('command.run', { command: COMMAND }, async ($, e) => {
-    const arg = e.args.trim().toLowerCase()
-    if (arg === 'unhide' || arg.startsWith('unhide ')) {
-      const before = entriesOf(await $.store.get(HIDDEN_KEY))
-      // `unhide owner/repo#N` shows one pull request again; `unhide` alone shows them all.
-      const named = new Set(refsIn(e.args).map(r => r.toLowerCase()))
-      const after = named.size > 0 ? before.filter(entry => !named.has(entry.ref.toLowerCase())) : []
-      await saveHidden($, after)
-      // Two queries can hide the same pull request, so pull requests are counted, not entries.
-      const count = new Set(before.map(entry => entry.ref)).size - new Set(after.map(entry => entry.ref)).size
-      return {
-        text:
-          count === 0
-            ? 'No hidden pull request matched.'
-            : `${count} hidden pull request${count === 1 ? ' is' : 's are'} shown again.`,
-      }
-    }
+    const [first, ...rest] = e.args.trim().split(/\s+/)
+    const word = first?.toLowerCase()
+    const usage = `/${COMMAND} [reviews|mine] [on|off], or /${COMMAND} unhide [owner/repo#N]`
+    if (word === 'unhide') return { text: await unhide($, rest.join(' '), usage) }
     // `reviews` or `mine` first switches that list alone; otherwise both switch together.
-    const words = arg.split(/\s+/).filter(Boolean)
-    const list = words[0] === 'reviews' || words[0] === 'mine' ? words.shift() as ListName : undefined
-    const [to, ...extra] = words
-    if (extra.length > 0 || (to !== undefined && to !== 'on' && to !== 'off')) {
-      return { text: `Usage: /${COMMAND} [reviews|mine] [on|off], or /${COMMAND} unhide [owner/repo#N]. Nothing changed.` }
-    }
-    const wanted = to === undefined ? !(list ? lists[list] : isAnyOn(lists)) : to === 'on'
-    await setLists($, list ? { ...lists, [list]: wanted } : { reviews: wanted, mine: wanted })
-    if (!isAnyOn(lists)) return { text: 'The PR review queue is off.' }
-    const every = config.refreshMinutes === 1 ? 'minute' : `${config.refreshMinutes} minutes`
-    if (lists.reviews && lists.mine) return { text: `The PR review queue is on. It checks your review queue every ${every}.` }
-    const [shown, notShown] = lists.reviews ? ['Reviews waiting', 'My PRs'] : ['My PRs', 'Reviews waiting']
-    return { text: `${shown} is on and ${notShown} is off. The queue checks every ${every}.` }
+    return { text: word === 'reviews' || word === 'mine' ? await switchLists($, word, rest.join(' '), usage) : await switchLists($, undefined, e.args, usage) }
   })
+  for (const list of LISTS) {
+    on('command.run', { command: LIST_COMMANDS[list] }, async ($, e) => ({
+      text: await switchLists($, list, e.args, `/${LIST_COMMANDS[list]} [on|off]`),
+    }))
+  }
+  on('command.run', { command: UNHIDE_COMMAND }, async ($, e) => ({
+    text: await unhide($, e.args, `/${UNHIDE_COMMAND} [owner/repo#N]`),
+  }))
 
   // A review started from the queue or typed by hand marks its PRs yellow.
   on('command.run', async ($, e, next) => {

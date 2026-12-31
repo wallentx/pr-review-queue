@@ -77,7 +77,7 @@ declare module 'claude-code' {
       mine: Shaped<Mine | null>
       /** Whether the My PRs list is shown. */
       isMineExpanded: boolean
-      /** Each list's scope, also kept in the store across sessions. */
+      /** Each list's scope, which the scopes file keeps for each directory. */
       scopes: Shaped<Scopes>
       statuses: Shaped<Record<string, ReviewStatus>>
       agents: Shaped<Record<string, string>>
