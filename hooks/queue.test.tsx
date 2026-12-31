@@ -1538,3 +1538,23 @@ test('picking the scope already in use saves it for the directory without anothe
   expect(searches).toHaveLength(1)
   await ui.unmount()
 })
+
+test('each list and unhide have a command of their own that answers without a turn', async ($, on) => {
+  const { ui } = await scopeSession($, on, undefined, { args: 'off' })
+  // No hook stands in for the engine's own run, so a command passed on to it would fail here.
+  const run = async (name: string, args = '') => {
+    const { text } = await $.command.run({ command: `pr-review-queue:${name}`, args } as Parameters<typeof $.command.run>[0])
+    await settle()
+    return text
+  }
+  expect(await run('mine')).toStartWith('My PRs is on and Reviews waiting is off.')
+  expect(await run('reviews', 'on')).toStartWith('The PR review queue is on.')
+  expect(await run('mine', ' OFF ')).toStartWith('Reviews waiting is on and My PRs is off.')
+  expect(await run('reviews')).toBe('The PR review queue is off.')
+  // An argument meant for /pr-queue is not read as a second list.
+  expect(await run('reviews', 'mine')).toBe('Usage: /pr-review-queue:reviews [on|off]. Nothing changed.')
+  expect(await run('mine', 'unhide')).toBe('Usage: /pr-review-queue:mine [on|off]. Nothing changed.')
+
+  expect(await run('unhide')).toBe('No hidden pull request matched.')
+  await ui.unmount()
+})
